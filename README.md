@@ -369,6 +369,7 @@ On Windows PowerShell 5.1, use `powershell -File ...` in place of `pwsh -File ..
 | 🟡 `[WARN]` | Works, but should be fixed, or worth a look (for example, an earlier failed attempt, SHA-1, a certificate that expires soon). |
 | ⚪ `[INFO]` | Context only. |
 | 🟣 `[CHAIN]` | Only for an app behind a proxy IdP such as Okta: an expected difference, never a failure. See [Sign-in flows](AUTH-FLOWS.md#output). |
+| 🟩 `[MFA]` | Black on green. How the user signed in and whether MFA was applied. Information only, never a failure. |
 
 The **Verdict** at the end names the step that broke:
 
@@ -440,6 +441,7 @@ The scripts show whether **Entra's token is good**. If it is, and the app still 
 | 👤 **User** | NameID is present and fits its format; warns on `transient` |
 | ✍ **Signature** | The signature is valid, it signs its own element, the algorithm (warns on SHA-1), and certificate expiry (warns at under 60 days) |
 | 🧾 **Claims** | Lists every claim; finds role and group claims; flags group overage, empty claims, and a mismatch between the `tenantid` claim and the issuer |
+| 🔐 **MFA / sign-in method** | MFA in the token (`authnmethodsreferences` = `multipleauthn`); with a HAR, how the user signed in: password, MFA by phone (Authenticator push or code, SMS, call) and its result, passwordless (Authenticator phone sign-in, passkey / FIDO2, certificate), or SSO (Seamless SSO, Windows Hello / PRT); a CONFIRMED / NOT APPLIED / UNKNOWN result; the Request ID to look up in the Sign-in logs |
 | 🔗 **Request ↔ Response** ⭐ | Request ID = InResponseTo; request Issuer = Audience; request ACS URL = Destination; same tenant; NameID format and sign-in method as asked; RelayState round trip; clock order |
 | 📜 **Certificates (Entra ↔ app)** ⭐ *(with `-AppCertFile` / `-MetadataFile`)* | The app trusts the signing certificate; the signature verifies with the **app's** certificate; app certificate expiry; metadata entityID = Issuer; the signing certificate is in the metadata; the request went to Entra's Login URL; Entra publishes a renewal certificate the app doesn't have yet |
 | 🌐 **App side** *(HAR)* | Entra's form vs. the ACS POST (identical?); whether the browser POSTed at all; the app's HTTP status; redirect chain and the page it landed on; app error text; session cookie flags (SameSite / Secure); **login loop**; app server clock (HTTP Date) |

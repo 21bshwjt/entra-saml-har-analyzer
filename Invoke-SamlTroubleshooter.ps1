@@ -9,6 +9,8 @@
     Request    the app's AuthnRequest: Issuer (Entity ID), ACS URL, binding, NameID policy, AuthnContext, signing
     Entra      AADSTS errors on Entra's pages, with the fix and the Request ID to look up in the Sign-in logs
     Response   status, issuer/tenant, audience, destination/recipient, time window, NameID, signatures, cert, claims
+    MFA        MFA in the token (authnmethodsreferences) and, from a HAR, the sign-in method: password, MFA by phone
+               (push / code / SMS / call) and its result, passwordless (phone sign-in, passkey, certificate) or SSO
     Match      request <-> response: ID/InResponseTo, Entity ID/Audience, ACS URL/Destination, tenant,
                NameID format, AuthnContext, RelayState round trip, clocks
     App        what Entra sent vs what the app got, ACS status, redirect chain, session cookie, login loop, server clock
@@ -117,8 +119,9 @@ $script:warns     = 0
 $script:area      = 'General'
 $script:failAreas = [ordered]@{}
 
-function Out-Line([string]$text = '', [string]$color = 'Gray') {
-  Write-Host $text -ForegroundColor $color
+function Out-Line([string]$text = '', [string]$color = 'Gray', [string]$bg = '') {
+  if ($bg) { Write-Host $text -ForegroundColor $color -BackgroundColor $bg }
+  else     { Write-Host $text -ForegroundColor $color }
   $script:lines.Add($text)
 }
 function Write-SamlSection([string]$title, [string]$area) {
@@ -142,6 +145,8 @@ function Warn($name, $msg, $hint) {
 function Info($name, $msg) { Out-Line ("[INFO] {0,-26} {1}" -f $name, $msg) 'Gray' }
 # Chained sign-in (app -> proxy IdP such as Okta -> Entra): expected differences, shown in Magenta; never a FAIL or WARN
 function Note($name, $msg) { Out-Line ("[CHAIN] {0,-25} {1}" -f $name, $msg) 'Magenta' }
+# MFA / sign-in method evidence: black text on a green background; informational, never a FAIL or WARN
+function Mfa($name, $msg) { Out-Line ("[MFA]  {0,-26} {1}" -f $name, $msg) 'Black' 'Green' }
 
 # Mask personal values when -Redact is on
 function Hide-Value([string]$s) {
@@ -363,6 +368,7 @@ $aadsts = @{
   '750054' = "SAMLRequest missing: the app must send it as a query string (HTTP-Redirect) or form field (HTTP-POST)"
   '50076'  = "MFA required (Conditional Access or per-user MFA) - the user must complete MFA"
   '50079'  = "The user must register for MFA"
+  '50074'  = "Strong authentication (MFA) required - the user must complete MFA"
   '53003'  = "Blocked by Conditional Access - open the sign-in log entry > Conditional Access tab to see which policy"
   '50020'  = "The user's account isn't in this tenant - invite them as a guest or use a tenant account"
   '50058'  = "Silent sign-in (IsPassive=true) but the user isn't signed in - remove IsPassive from the app's request"
@@ -375,6 +381,7 @@ $aadsts = @{
 #  1. Read the inputs
 # =====================================================================
 $entries = @(); $reqs = @(); $forms = @(); $posts = @(); $errs = @(); $appRedirects = @(); $idpPages = @()
+$mfaEv = @()     # sign-in method evidence (password, MFA prompt/result, passwordless, device SSO) for the MFA section
 $withBody = 0
 $responseText = ''; $respSource = ''
 $post = $null; $form = $null; $notSent = $false
@@ -451,6 +458,44 @@ if ($HarFile) {
           Entry = $e; Body = $body
         }
       }
+    }
+
+    # Sign-in method evidence (MFA section). Only names and results are kept - never a password or code.
+    $ev = $null
+    $reqText = [string]$e.request.postData.text
+    if ($isIdp -and $url -match '(?i)/SAS/(BeginAuth|EndAuth|ProcessAuth)') {
+      $kind = $Matches[1]
+      $mid  = [regex]::Match($reqText + ' ' + $body, '"AuthMethodId"\s*:\s*"([^"]+)"').Groups[1].Value
+      if (-not $mid) { $mid = Unesc (Get-FormParam $e 'mfaAuthMethod') }
+      $ev = [pscustomobject]@{ Kind = $kind; Method = $mid
+            Result = [regex]::Match($body, '"ResultValue"\s*:\s*"([^"]+)"').Groups[1].Value
+            Success = [regex]::Match($body, '"Success"\s*:\s*(true|false)').Groups[1].Value }
+    } elseif ($isIdp -and $url -match '(?i)/fido/' -and [int]$e.response.status -lt 400) {
+      # Only an accepted passkey call counts (a 4xx is a failed / cancelled attempt)
+      $ev = [pscustomobject]@{ Kind = 'Fido'; Method = 'Passkey / FIDO2 security key'; Result = ''; Success = '' }
+    } elseif ($url -match '(?i)^https://[^/]*certauth\.login\.microsoftonline\.' -and [int]$e.response.status -lt 400) {
+      $ev = [pscustomobject]@{ Kind = 'Cert'; Method = 'Certificate (CBA / smart card)'; Result = ''; Success = '' }
+    } elseif ($url -match '(?i)^https://autologon\.microsoftazuread-sso\.com/' -and [int]$e.response.status -eq 200) {
+      # Seamless SSO probe: 401 = not available / Kerberos ticket not sent; only 200 means it worked
+      $ev = [pscustomobject]@{ Kind = 'Kerberos'; Method = 'Seamless SSO (Kerberos, domain-joined PC)'; Result = ''; Success = '' }
+    } elseif ($isIdp -and $method -eq 'POST' -and (Get-FormParam $e 'psRNGCSLK')) {
+      $ev = [pscustomobject]@{ Kind = 'PhoneSignIn'; Method = 'Authenticator phone sign-in (passwordless)'; Result = ''; Success = '' }
+    } elseif ($isIdp -and $method -eq 'POST' -and (Get-FormParam $e 'passwd')) {
+      $ev = [pscustomobject]@{ Kind = 'Password'; Method = 'Password typed'; Result = ''; Success = '' }
+    } elseif ($isIdp -and $body -and $body -match '"urlBeginAuth"\s*:') {
+      $ev = [pscustomobject]@{ Kind = 'MfaPage'; Method = [regex]::Match($body, '"authMethodId"\s*:\s*"([^"]+)"[^}]*"isDefault"\s*:\s*true').Groups[1].Value; Result = ''; Success = '' }
+    } elseif (-not $isIdp -and $url -match '(?i)okta.*(/api/v1/authn/factors/[^/]+/verify|/idp/idx/challenge/answer|/idp/idx/authenticators/poll)') {
+      $ev = [pscustomobject]@{ Kind = 'ProxyMfa'; Method = 'MFA at the proxy IdP (Okta)'; Result = [string]$e.response.status; Success = '' }
+    }
+    if (-not $ev -and $isIdp) {
+      # Device SSO: the browser sent the device's Primary Refresh Token (Windows Hello / Entra-joined device)
+      $prt = @($e.request.headers) + @($e.request.cookies) | Where-Object { $_ -and $_.name -ieq 'x-ms-RefreshTokenCredential' }
+      if ($prt) { $ev = [pscustomobject]@{ Kind = 'DeviceSso'; Method = 'Device SSO (PRT: Windows Hello / Entra-joined device)'; Result = ''; Success = '' } }
+    }
+    if ($ev) {
+      $ev | Add-Member Index $i; $ev | Add-Member Time $time
+      $ev | Add-Member RequestId (Get-Header $e.response 'x-ms-request-id' | Select-Object -First 1)
+      $mfaEv += $ev
     }
 
     # Entra error pages (AADSTS)
@@ -965,6 +1010,129 @@ if (-not $x) {
       Info 'Groups' 'No group claim sent (add one in Attributes & Claims if the app needs it)'
     }
     if ($overage) { Warn 'Group overage' "Entra sent 'groups.link' instead of the groups" "Filter the group claim to 'Groups assigned to the application'" }
+  }
+}
+
+# =====================================================================
+#  5b. MFA / sign-in method (informational: black on green, never a FAIL or WARN)
+#      Token evidence: the authnmethodsreferences claim (and AuthnContextClassRef).
+#      Capture evidence: Entra's MFA calls (SAS/BeginAuth, EndAuth, ProcessAuth), passwordless and SSO traces.
+# =====================================================================
+if ($HarFile -or $x) {
+  $script:area = 'Response'
+  Out-Line ''
+  Out-Line '---- MFA / sign-in method ----' 'Black' 'Green'
+
+  function Get-MfaMethodName([string]$id) {
+    switch -regex ($id) {
+      '^PhoneAppNotification$' { return 'phone: Authenticator push' }
+      '^PhoneAppOTP$'          { return 'phone: Authenticator code' }
+      'SMS'                    { return 'phone: SMS code' }
+      'Voice'                  { return 'phone: call' }
+      'OTP|Oath|Token'         { return 'OATH / hardware token code' }
+      default                  { return $id }
+    }
+  }
+
+  # --- Token: authnmethodsreferences ---
+  $amr = @()
+  if ($asrt) {
+    foreach ($a in @($asrt.SelectNodes(".//*[local-name()='Attribute']"))) {
+      if ($a.GetAttribute('Name') -match '(?i)authnmethodsreferences$') {
+        $amr += @($a.SelectNodes("*[local-name()='AttributeValue']") | ForEach-Object { ($_.get_InnerText().Trim().TrimEnd('/') -split '/')[-1] })
+      }
+    }
+  }
+  $tokMfa = $null   # $true / $false / $null (unknown)
+  if ($amr.Count) {
+    $tokMfa = [bool]($amr -match '(?i)multipleauthn|^mfa$|ngcmfa')
+    Mfa 'MFA in token' ("{0} - authnmethodsreferences: {1}" -f $(if ($tokMfa) { 'YES' } else { 'NO' }), ($amr -join ', '))
+  } elseif ($authCtx -match '(?i)MultiFactor|mfa') {
+    $tokMfa = $true
+    Mfa 'MFA in token' "YES - AuthnContextClassRef: $($authCtx -replace '.*:', '')"
+  } elseif ($asrt) {
+    Mfa 'MFA in token' 'UNKNOWN - no authnmethodsreferences claim in this token'
+  } elseif ($encrypted) {
+    Mfa 'MFA in token' 'UNKNOWN - the assertion is encrypted (token encryption is on)'
+  } else {
+    Mfa 'MFA in token' 'UNKNOWN - no readable token in this capture'
+  }
+
+  # --- Capture: what the user actually did ---
+  $sas      = @($mfaEv | Where-Object { $_.Kind -in 'BeginAuth', 'EndAuth', 'ProcessAuth' })
+  $mfaPage  = $mfaEv | Where-Object { $_.Kind -eq 'MfaPage' } | Select-Object -First 1
+  $pwTyped  = [bool]($mfaEv | Where-Object { $_.Kind -eq 'Password' })
+  $pless    = @($mfaEv | Where-Object { $_.Kind -in 'PhoneSignIn', 'Fido', 'Cert' } | Sort-Object Kind -Unique)
+  $sso      = @($mfaEv | Where-Object { $_.Kind -in 'DeviceSso', 'Kerberos' } | Sort-Object Kind -Unique)
+  $proxyMfa = @($mfaEv | Where-Object { $_.Kind -eq 'ProxyMfa' })
+
+  $mMethod = (@($sas | Where-Object { $_.Method }) | Select-Object -Last 1).Method
+  if (-not $mMethod -and $mfaPage) { $mMethod = $mfaPage.Method }
+  $endAuth = @($sas | Where-Object { $_.Kind -eq 'EndAuth' -and $_.Result }) | Select-Object -Last 1
+  $mDone = $null    # $true completed / $false failed / $null unknown
+  if ($endAuth) { $mDone = ($endAuth.Result -eq 'Success') }
+  elseif (@($sas | Where-Object { $_.Kind -eq 'ProcessAuth' }).Count) { $mDone = $true }
+  $prompted = [bool]($sas.Count -or $mfaPage)
+
+  if (-not $HarFile) {
+    Mfa 'Capture' 'no HAR - only the token was checked. Add -HarFile to see the method (phone, passwordless, SSO)'
+  } else {
+    Mfa 'Password' $(if ($pwTyped) { 'typed in this capture' } else { 'not typed in this capture' })
+  }
+  if (-not $HarFile) { }
+  elseif ($prompted) {
+    $res = if ($mDone -eq $true) { 'Success' } elseif ($mDone -eq $false) { "FAILED ($($endAuth.Result))" } else { 'result not in the capture' }
+    $first = @($sas) + @($mfaPage) | Where-Object { $_ } | Sort-Object Index | Select-Object -First 1
+    Mfa 'MFA prompt in capture' ("YES - {0}, result: {1}  (#{2})" -f $(if ($mMethod) { "$(Get-MfaMethodName $mMethod) ($mMethod)" } else { 'method not in the capture' }), $res, $first.Index)
+  } else {
+    Mfa 'MFA prompt in capture' 'NO - no MFA prompt (SAS/BeginAuth/EndAuth) seen'
+  }
+  foreach ($p in $pless) { Mfa 'Passwordless' "$($p.Method)  (#$($p.Index))" }
+  foreach ($s in $sso)   { Mfa 'Single sign-on' "$($s.Method)  (#$($s.Index))" }
+  $polErr = @($errs | Where-Object { $_.Code -in '50072', '50074', '50076', '50079' })
+  foreach ($pe in $polErr) { Mfa 'Asked by policy' "AADSTS$($pe.Code): Conditional Access / per-user MFA asked for MFA  (#$($pe.Index))" }
+  if ($proxyMfa.Count) { Mfa "MFA at $(if ($proxy) { $proxy.Vendor } else { 'Okta' })" "factor verify calls seen ($($proxyMfa.Count)) - the proxy's own MFA, separate from Entra's" }
+
+  # --- Sign-in method: what kind of sign-in this was ---
+  $kindText = $(
+    if (-not $HarFile) { 'Not visible without a HAR' }
+    elseif ($pless | Where-Object { $_.Kind -eq 'PhoneSignIn' }) { 'Passwordless - Authenticator phone sign-in (counts as MFA)' }
+    elseif ($pless | Where-Object { $_.Kind -eq 'Fido' })   { 'Passwordless - passkey / FIDO2 key (counts as MFA)' }
+    elseif ($pless | Where-Object { $_.Kind -eq 'Cert' })   { 'Certificate-based sign-in (MFA if CBA is set to multi-factor)' }
+    elseif ($prompted -and $mDone -ne $false)               { "Password + MFA ($(if ($mMethod) { Get-MfaMethodName $mMethod } else { 'second factor' }))" }
+    elseif ($prompted)                                      { 'Password + MFA attempted, MFA FAILED' }
+    elseif ($sso -and $tokMfa)                              { 'Single sign-on with an MFA session (e.g. Windows Hello / PRT) - no prompt needed' }
+    elseif ($sso)                                           { 'Single sign-on (no prompt)' }
+    elseif ($pwTyped -and $tokMfa)                              { 'Password, MFA already satisfied (earlier session / remembered device)' }
+    elseif ($pwTyped)                                           { 'Password only' }
+    elseif ($tokMfa)                                        { 'Existing session that already had MFA (no prompt in this capture)' }
+    else                                                    { 'Not visible in this capture' })
+  Mfa 'Sign-in method' $kindText
+
+  # --- Result: is MFA confirmed? ---
+  $verdict = $(
+    if (-not $HarFile -and $tokMfa -eq $true)                    { 'CONFIRMED - the token says MFA (add -HarFile to see how it was done)' }
+    elseif (-not $HarFile -and $tokMfa -eq $false)               { 'NOT APPLIED - this token was issued without MFA' }
+    elseif (-not $HarFile)                                       { 'UNKNOWN - check the Sign-in logs (Authentication Details tab)' }
+    elseif ($tokMfa -eq $true -and $prompted -and $mDone -ne $false) { 'CONFIRMED - MFA was prompted and completed in this sign-in, and the token says MFA' }
+    elseif ($tokMfa -eq $true -and $pless.Count)                 { 'CONFIRMED - passwordless sign-in, and the token says MFA' }
+    elseif ($tokMfa -eq $true)                                   { 'CONFIRMED (satisfied, not prompted now) - the token says MFA; it came from an earlier MFA session, a remembered device, Windows Hello/PRT, or a federated IdP' }
+    elseif ($tokMfa -eq $false -and $prompted)                   { "MISMATCH - MFA was prompted in the capture, but this token doesn't say MFA (maybe another sign-in) - check the Sign-in logs" }
+    elseif ($tokMfa -eq $false)                                  { 'NOT APPLIED - this token was issued without MFA' }
+    elseif ($prompted -and $mDone -eq $true)                     { "LIKELY - MFA completed in the capture, but the token can't confirm it - check the Sign-in logs" }
+    elseif ($prompted -and $mDone -eq $false)                    { "NOT COMPLETED - MFA failed ($($endAuth.Result))" }
+    elseif ($pless.Count)                                        { "LIKELY - passwordless sign-in seen, but the token can't confirm it - check the Sign-in logs" }
+    else                                                         { "UNKNOWN - check the Sign-in logs (Authentication Details tab)" })
+  Mfa 'MFA result' $verdict
+  if ($proxy) { Mfa 'Chained sign-in' "this is Entra's MFA. $($proxy.Vendor) may also run its own MFA - see its System Log" }
+
+  # --- Where to prove it: Entra Sign-in logs ---
+  $look = if ($form -and $form.RequestId) { $form } else { @($mfaEv + $idpPages | Where-Object { $_.RequestId } | Sort-Object Index) | Select-Object -Last 1 }
+  if ($look) {
+    $crid = Get-Header $entries[$look.Index].response 'client-request-id' | Select-Object -First 1
+    $ids = "Request ID $($look.RequestId)"
+    if ($crid) { $ids += ", Correlation ID $crid" }
+    Mfa 'Find it in Sign-in logs' "$ids at $(Fmt $look.Time) -> Authentication Details tab"
   }
 }
 
