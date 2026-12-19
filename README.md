@@ -34,6 +34,7 @@
 - 🎥 [Step 1 · Capture the login](#step-1)
 - 🧪 [Step 2 · Run the check](#step-2)
 - 📖 [Step 3 · Read the result](#step-3)
+  - 🟩 [Reading the MFA lines](#read-mfa)
 - 🔁 [Step 4 · Replay test (optional)](#step-4)
 - ✅ [What gets checked](#checks)
 - 🧯 [Troubleshooting](#troubleshooting)
@@ -369,7 +370,7 @@ On Windows PowerShell 5.1, use `powershell -File ...` in place of `pwsh -File ..
 | 🟡 `[WARN]` | Works, but should be fixed, or worth a look (for example, an earlier failed attempt, SHA-1, a certificate that expires soon). |
 | ⚪ `[INFO]` | Context only. |
 | 🟣 `[CHAIN]` | Only for an app behind a proxy IdP such as Okta: an expected difference, never a failure. See [Sign-in flows](AUTH-FLOWS.md#output). |
-| 🟩 `[MFA]` | Black on green. How the user signed in and whether MFA was applied. Information only, never a failure. |
+| 🟩 `[MFA]` | Black on green. How the user signed in and whether MFA was applied, fresh or from a claim. Information only, never a failure. See [Reading the MFA lines](#read-mfa). |
 | 🟦 `[FORCE]` | Black on cyan. The request's two sign-in switches from [Microsoft's AuthnRequest spec](https://learn.microsoft.com/entra/identity-platform/single-sign-on-saml-protocol#authnrequest): **ForceAuthn** (re-authenticate even with a valid session) and **IsPassive** (silent only, never prompt), each shown as true / false / not sent, plus who sets ForceAuthn: the app, or the proxy IdP such as Keycloak or Okta. A request with either set to true is highlighted in the timeline, and both true at once is a WARN. The `[FORCE]` lines themselves never fail. |
 | 🔷 `[SESSION]` | White on dark blue. The **Correlation ID** of each Entra sign-in flow (use it to find the attempt in the Sign-in logs), and whether the Entra session cookie is in the HAR. The cookie is a live token, so it is never printed. Information only. |
 | 🟨 `[AUTHN]` | Black on dark yellow. The **authentication context class URI**, named as in [Microsoft's tables](https://learn.microsoft.com/entra/identity-platform/single-sign-on-saml-protocol): what the request **asked** for (`RequestedAuthnContext`, WARN if it isn't one of the 12 supported URIs or `Comparison` isn't `exact`) and what Entra **returned** (`AuthnContextClassRef`, with the sign-in methods it stands for). Also `AuthnInstant`: **FRESH** sign-in during this flow, or **SESSION REUSED** from earlier, cross-checked with ForceAuthn. |
@@ -387,6 +388,39 @@ The **Verdict** at the end names the step that broke:
 
 > [!IMPORTANT]
 > **ALL CHECKS PASSED** means the sign-in is correct from Entra's side. If the app still fails, compare the **Confirm these** values at the end with the app's configuration, or pass them with `-Expected...`, and read the app's server log.
+
+<a id="read-mfa"></a>
+### 🟩 Reading the MFA lines
+
+```
+[MFA]  MFA in token               YES - authnmethodsreferences: multipleauthn
+```
+
+This line means **the token Entra sent to the app says MFA was satisfied**:
+
+- **MFA in token:** the script read the SAML response Entra sent to the app.
+- **YES:** the token records MFA.
+- **authnmethodsreferences:** the claim where Entra lists how the user signed in (`http://schemas.microsoft.com/claims/authnmethodsreferences`).
+- **multipleauthn:** the value Entra puts there when MFA was satisfied, meaning more than one factor.
+
+On its own, it **doesn't** say whether the user did MFA **just now** or Entra **reused** an earlier MFA. The value is the same in both cases:
+
+- **Fresh MFA:** the user approved a push, entered a code, or used a passkey during this sign-in.
+- **Reused MFA (a claim):** MFA was done earlier and carried over. That can be the device's PRT (Windows Hello / Entra-joined PC), an earlier MFA session in the browser, or another IdP passing on its MFA.
+
+The **`Fresh MFA or claim?`** line answers that, from what the HAR shows:
+
+| Line says | What happened |
+|---|---|
+| `FRESH MFA - done in this capture (phone: Authenticator push)` | An MFA prompt was completed in this sign-in. |
+| `FRESH strong sign-in - passwordless in this capture (Passkey / FIDO2 security key)` | A passwordless method was used in this sign-in. It counts as MFA. |
+| `FROM A CLAIM - … the device PRT … carried MFA` | No MFA prompt. The browser sent the device's PRT, which carried MFA. |
+| `FROM A CLAIM (likely) - …` | No MFA prompt, and no PRT visible in the HAR (a saved HAR often drops it). The PRT or an earlier MFA session carried MFA. |
+
+For a claim, check the user's entry in **Entra > Sign-in logs > Authentication Details**. The `Confirm in Sign-in log` line says what to look for: "MFA requirement satisfied by claim in the token" or "Previously satisfied" means a claim, and a method row with "Success" at the time of the sign-in means fresh MFA.
+
+> [!NOTE]
+> `AuthnInstant` (the `[AUTHN] Authenticated at` line) can't tell the two apart: a sign-in with the PRT also gets a fresh time. Only an MFA prompt or passwordless step in the HAR proves fresh MFA.
 
 <a id="step-4"></a>
 ## 🔁 Step 4 · Replay test (optional)
@@ -444,7 +478,7 @@ The scripts show whether **Entra's token is good**. If it is, and the app still 
 | 👤 **User** | NameID is present and fits its format; warns on `transient` |
 | ✍ **Signature** | The signature is valid, it signs its own element, the algorithm (warns on SHA-1), and certificate expiry (warns at under 60 days) |
 | 🧾 **Claims** | Lists every claim; finds role and group claims; flags group overage, empty claims, and a mismatch between the `tenantid` claim and the issuer |
-| 🔐 **MFA / sign-in method** | MFA in the token (`authnmethodsreferences` = `multipleauthn`); with a HAR, how the user signed in: password, MFA by phone (Authenticator push or code, SMS, call) and its result, passwordless (Authenticator phone sign-in, passkey / FIDO2, certificate), or SSO (Seamless SSO, Windows Hello / PRT); a CONFIRMED / NOT APPLIED / UNKNOWN result; the Request ID to look up in the Sign-in logs |
+| 🔐 **MFA / sign-in method** | MFA in the token (`authnmethodsreferences` = `multipleauthn`); with a HAR, how the user signed in: password, MFA by phone (Authenticator push or code, SMS, call) and its result, passwordless (Authenticator phone sign-in, passkey / FIDO2, certificate), or SSO (Seamless SSO, Windows Hello / PRT); a CONFIRMED / NOT APPLIED / UNKNOWN result; **fresh MFA or a claim** (`multipleauthn` also appears when MFA came from the device PRT or an earlier session: only an MFA prompt or passwordless step in the HAR proves fresh MFA, otherwise it says what to look for in the Sign-in log); the Request ID to look up in the Sign-in logs |
 | 🟨 **Authentication context** | Class URI asked (12 supported values, `Comparison="exact"`) and returned, named as in Microsoft's tables; `AuthnInstant` shows a fresh sign-in or a reused session; WARN when `ForceAuthn=true` but the session was reused |
 | 🔗 **Request ↔ Response** ⭐ | Request ID = InResponseTo; request Issuer = Audience; request ACS URL = Destination; same tenant; NameID format and sign-in method as asked; RelayState round trip; clock order |
 | 📜 **Certificates (Entra ↔ app)** ⭐ *(with `-AppCertFile` / `-MetadataFile`)* | The app trusts the signing certificate; the signature verifies with the **app's** certificate; app certificate expiry; metadata entityID = Issuer; the signing certificate is in the metadata; the request went to Entra's Login URL; Entra publishes a renewal certificate the app doesn't have yet |
