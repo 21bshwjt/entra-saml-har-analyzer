@@ -370,6 +370,8 @@ On Windows PowerShell 5.1, use `powershell -File ...` in place of `pwsh -File ..
 | ⚪ `[INFO]` | Context only. |
 | 🟣 `[CHAIN]` | Only for an app behind a proxy IdP such as Okta: an expected difference, never a failure. See [Sign-in flows](AUTH-FLOWS.md#output). |
 | 🟩 `[MFA]` | Black on green. How the user signed in and whether MFA was applied. Information only, never a failure. |
+| 🟦 `[FORCE]` | Black on cyan. Whether the request forces a fresh sign-in (`ForceAuthn`: true / false / not sent) and who sets it: the app, or the proxy IdP such as Keycloak or Okta. A request with `ForceAuthn=true` is also highlighted in the timeline. Information only, never a failure. |
+| 🔷 `[SESSION]` | White on dark blue. The **Correlation ID** of each Entra sign-in flow (use it to find the attempt in the Sign-in logs), and whether the Entra session cookie is in the HAR. The cookie is a live token, so it is never printed. Information only. |
 
 The **Verdict** at the end names the step that broke:
 
@@ -434,7 +436,7 @@ The scripts show whether **Entra's token is good**. If it is, and the app still 
 | Section | Checks |
 |---|---|
 | 🧭 **Login timeline** ⭐ | Every SAML step in order, with time and HAR entry number; warns when the HAR was saved without content |
-| 📨 **SAML request** ⭐ | Issuer (Entity ID) sent; ACS URL uses HTTPS; tenant; asks for HTTP-POST; NameID format and sign-in method asked; ForceAuthn / IsPassive; signed or not (SHA-1 warning); warns when one capture used **different Entity IDs**; warns on a sign-out request |
+| 📨 **SAML request** ⭐ | Issuer (Entity ID) sent; ACS URL uses HTTPS; tenant; asks for HTTP-POST; NameID format and sign-in method asked; **ForceAuthn** (always shown: true / false / not sent, who sets it, and other causes of repeated prompts) / IsPassive; signed or not (SHA-1 warning); warns when one capture used **different Entity IDs**; warns on a sign-out request |
 | 🏛 **Entra ID** ⭐ | AADSTS errors from Entra's pages, each with the fix, plus the Request ID / Correlation ID for the Sign-in logs; an earlier error followed by a success is a WARN; warns when the request reached Entra but nothing came back |
 | 📨 **SAML response** | Status = Success; Issuer is an Entra tenant (`https://sts.windows.net/<tenant>/`); the Response and the Assertion have the same issuer; Audience is present; Destination = Recipient; ACS URL uses HTTPS; InResponseTo values match (SP- or IdP-initiated) |
 | ⏰ **Time** | The assertion was valid when issued (NotBefore / NotOnOrAfter) and the delivery deadline |

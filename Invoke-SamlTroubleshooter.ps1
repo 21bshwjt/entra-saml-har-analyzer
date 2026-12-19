@@ -147,6 +147,10 @@ function Info($name, $msg) { Out-Line ("[INFO] {0,-26} {1}" -f $name, $msg) 'Gra
 function Note($name, $msg) { Out-Line ("[CHAIN] {0,-25} {1}" -f $name, $msg) 'Magenta' }
 # MFA / sign-in method evidence: black text on a green background; informational, never a FAIL or WARN
 function Mfa($name, $msg) { Out-Line ("[MFA]  {0,-26} {1}" -f $name, $msg) 'Black' 'Green' }
+# ForceAuthn (does this request force a fresh sign-in?): black text on a cyan background; informational, never a FAIL or WARN
+function Force($name, $msg) { Out-Line ("[FORCE] {0,-25} {1}" -f $name, $msg) 'Black' 'Cyan' }
+# Correlation ID / Entra session (to look up in the Sign-in logs): white text on a dark blue background; informational
+function Sess($name, $msg) { Out-Line ("[SESSION] {0,-23} {1}" -f $name, $msg) 'White' 'DarkBlue' }
 
 # Mask personal values when -Redact is on
 function Hide-Value([string]$s) {
@@ -381,6 +385,7 @@ $aadsts = @{
 #  1. Read the inputs
 # =====================================================================
 $entries = @(); $reqs = @(); $forms = @(); $posts = @(); $errs = @(); $appRedirects = @(); $idpPages = @()
+$sessIds = @()   # correlation IDs (and page request IDs) seen on Entra's pages
 $mfaEv = @()     # sign-in method evidence (password, MFA prompt/result, passwordless, device SSO) for the MFA section
 $withBody = 0
 $responseText = ''; $respSource = ''
@@ -406,6 +411,12 @@ if ($HarFile) {
     if ($isIdp) {
       $rid = Get-Header $e.response 'x-ms-request-id' | Select-Object -First 1
       if ($rid) { $idpPages += [pscustomobject]@{ Index = $i; Time = $time; Url = $url; RequestId = $rid } }
+      # Correlation ID (and the page "sessionId", which is really its request ID), from the settings Entra builds into its pages
+      if ($body) {
+        $sid = [regex]::Match($body, '"sessionId"\s*:\s*"([0-9a-fA-F-]{36})"').Groups[1].Value
+        $cid = [regex]::Match($body, '"correlationId"\s*:\s*"([0-9a-fA-F-]{36})"').Groups[1].Value
+        if ($sid -or $cid) { $sessIds += [pscustomobject]@{ Index = $i; Time = $time; SessionId = $sid; CorrelationId = $cid } }
+      }
     }
 
     # Step 2: the app sends the browser to Entra
@@ -542,7 +553,7 @@ if ($HarFile) {
         if (-not $down.Count) { $down = $fromOther }
         $pHost = ''; try { $pHost = ([Uri]$post.Url).Host } catch { }
         $allIss = ($down | ForEach-Object { $_.Issuer }) -join ' '
-        $vendor = if ($allIss -match '(?i)okta\.com') { 'Okta' } elseif ($allIss -match '(?i)ping') { 'Ping' } elseif ($allIss -match '(?i)auth0') { 'Auth0' } else { 'proxy IdP' }
+        $vendor = if ($allIss -match '(?i)okta\.com') { 'Okta' } elseif ($allIss -match '(?i)keycloak|/realms/') { 'Keycloak' } elseif ($allIss -match '(?i)ping') { 'Ping' } elseif ($allIss -match '(?i)auth0') { 'Auth0' } else { 'proxy IdP' }
         $proxy = [pscustomobject]@{
           Vendor = $vendor; Host = $pHost; Name = $(if ($pHost) { "$vendor ($pHost)" } else { $vendor })
           Posts  = @($down | ForEach-Object { $_.P }); Issuers = @($down | ForEach-Object { $_.Issuer } | Select-Object -Unique)
@@ -685,6 +696,8 @@ if ($HarFile) {
     $d = if ($r.Req) { "Issuer=$($r.Req.Issuer)  ID=$($r.Req.ID)" } else { "could not decode: $($r.ParseError)" }
     $ev = [pscustomobject]@{ I = $r.Index; T = $r.Time; S = "3. SAML request ($($r.Binding))"; D = $d; C = 'White' }
     if ($proxy -and $r.Url -notmatch $idpPattern) { $ev.S = "P. SAML request to $($proxy.Vendor)"; $ev.C = 'Magenta' }
+    # A request that forces a fresh sign-in stands out: black on cyan, like the [FORCE] lines
+    if ($r.Req -and $r.Req.ForceAuthn -eq 'true') { $ev.D += '  ForceAuthn=true'; $ev.C = 'Black'; $ev | Add-Member B 'Cyan' }
     $events += $ev
   }
   foreach ($er in $errs) { $events += [pscustomobject]@{ I = $er.Index; T = $er.Time; S = '!  Entra error'; D = (Short $er.Message 90); C = 'White' } }
@@ -722,7 +735,7 @@ if ($HarFile) {
   }
   foreach ($ev in ($events | Sort-Object I)) {
     $ts = if ($ev.T) { '{0:HH:mm:ss}' -f $ev.T.UtcDateTime } else { '--:--:--' }
-    Out-Line ("  {0}  #{1,-4} {2,-28} {3}" -f $ts, $ev.I, $ev.S, $ev.D) $ev.C
+    Out-Line ("  {0}  #{1,-4} {2,-28} {3}" -f $ts, $ev.I, $ev.S, $ev.D) $ev.C ([string]$ev.B)
   }
 }
 
@@ -772,7 +785,20 @@ if (-not $reqView) {
   $nf = if ($q.NameIdFormat) { $q.NameIdFormat -replace '.*:', '' } else { '(any)' }
   Info 'NameID format asked' $nf
   if ($q.AuthnCtx.Count) { Info 'AuthnContext asked' (($q.AuthnCtx | ForEach-Object { $_ -replace '.*:', '' }) -join ', ') }
-  if ($q.ForceAuthn -eq 'true') { Info 'ForceAuthn' 'true - Entra asks for credentials every time' }
+  if ($q.Type -eq 'AuthnRequest') {
+    # ForceAuthn is set by whoever sends this request (the app, or the proxy IdP in a chained sign-in) - Entra has no switch for it
+    $fa = [string]$q.ForceAuthn
+    if ($fa -eq 'true') {
+      Force 'ForceAuthn' 'true - this request forces a fresh sign-in: Entra ignores the existing session and asks for credentials'
+      $setBy = if ($q.Issuer -match '(?i)keycloak|/realms/') { "Keycloak (Issuer $($q.Issuer)): its SAML identity provider setting 'Force Authentication'" }
+               elseif ($proxy) { "$($proxy.Vendor): its identity provider settings for Entra (not the Entra app)" }
+               else { "the app's SSO settings (look for 'Force authentication' / 'Force re-login'), not the Entra app" }
+      Force 'Set by' $setBy
+    } else {
+      Force 'ForceAuthn' ("{0} - Entra can reuse the existing session (this request doesn't force a sign-in)" -f $(if ($fa) { $fa } else { 'not sent' }))
+      Force 'If users still re-prompt' "not caused by this request: check Conditional Access 'Sign-in frequency = Every time' in the sign-in log, or a lost session (cookies blocked, private window, 'Stay signed in' = No)"
+    }
+  }
   if ($q.IsPassive -eq 'true') { Warn 'IsPassive' 'true - Entra must not prompt' "Fails with AADSTS50058 if the user isn't already signed in" }
   if ($reqView.UrlSigned -or $q.Signed) {
     $alg = if ($reqView.SigAlg) { $reqView.SigAlg -replace '.*#', '' } else { 'embedded' }
@@ -796,6 +822,14 @@ if ($proxy -and $issuers.Count -gt 1) {
   if ($toProxy.Count) { Note "Issuer sent to $($proxy.Vendor)" "$($toProxy -join '  |  ')  (the app's Entity ID at $($proxy.Vendor), not in Entra - expected)" }
 } elseif ($issuers.Count -gt 1) {
   Warn 'Different Entity IDs' ($issuers -join '  |  ') "Requests in this capture used more than one Issuer. Only one matches the Entra app's Identifier - the app's config changed during the capture, or two apps are involved"
+}
+if ($proxy) {
+  # Chained sign-in: the app's own request to the proxy. Its ForceAuthn only forces a sign-in at the proxy, not at Entra.
+  foreach ($pr in @($reqs | Where-Object { $_.Index -ge 0 -and $_.Req -and $_.Url -notmatch $idpPattern })) {
+    $pfa = [string]$pr.Req.ForceAuthn
+    if (-not $pfa) { $pfa = 'not sent' }
+    Force "ForceAuthn to $($proxy.Vendor)" "$pfa (#$($pr.Index), the app's request) - forces a sign-in at $($proxy.Vendor) only; Entra follows the request above"
+  }
 }
 
 # =====================================================================
@@ -841,6 +875,30 @@ if (-not $HarFile) {
 }
 if ($form -and $form.RequestId) {
   Info 'Sign-in log Request ID' "$($form.RequestId) (the page that issued the response, $(Fmt $form.Time))"
+}
+# Correlation ID(s): one per sign-in flow at Entra - the key to find the attempt in the Sign-in logs.
+# Note: the "sessionId" on Entra's pages is NOT the browser session - it equals that page's x-ms-request-id.
+$cList = @($sessIds | Where-Object { $_.CorrelationId } | Group-Object CorrelationId | ForEach-Object {
+  $g = @($_.Group | Sort-Object Index)
+  [pscustomobject]@{ Id = $_.Name; First = $g[0]; Last = $g[-1]; Pages = $g.Count }
+} | Sort-Object { $_.First.Index })
+foreach ($cv in $cList) {
+  $span = if ($cv.Pages -gt 1) { "#$($cv.First.Index)-#$($cv.Last.Index), $($cv.Pages) Entra pages" } else { "#$($cv.First.Index)" }
+  Sess 'Correlation ID' "$($cv.Id)  ($span, from $(Fmt $cv.First.Time))"
+}
+if ($cList.Count -gt 1) { Sess 'Sign-in flows' "$($cList.Count) - Entra started more than one flow (a restart, reload or redirect); the last one is the attempt that counts" }
+if ($HarFile -and $withBody -gt 0 -and $idpPages.Count -and -not $cList.Count) { Sess 'Correlation ID' 'not found on Entra pages in this capture' }
+# The real Entra session lives in the ESTSAUTH / ESTSAUTHPERSISTENT cookies (a token: never printed)
+$estsSeen = $false
+if ($HarFile) {
+  foreach ($en in $entries) {
+    if ([string]$en.request.url -notmatch $idpPattern) { continue }
+    $ckNames = @(@($en.request.cookies) + @($en.response.cookies) | Where-Object { $_ } | ForEach-Object { [string]$_.name })
+    $ckNames += @((Get-Header $en.request 'cookie') -split ';' | ForEach-Object { ($_ -split '=', 2)[0].Trim() })
+    if ($ckNames -match '^ESTSAUTH') { $estsSeen = $true; break }
+  }
+  if ($estsSeen) { Sess 'Entra session' "ESTSAUTH cookie present in this HAR (a live session token - not printed; don't share this HAR)" }
+  else { Sess 'Entra session' "session cookie not in this HAR (removed when saved, normal) - find the session via the Correlation ID in the Sign-in logs" }
 }
 
 # =====================================================================
