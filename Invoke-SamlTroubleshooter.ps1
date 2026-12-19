@@ -11,6 +11,8 @@
     Response   status, issuer/tenant, audience, destination/recipient, time window, NameID, signatures, cert, claims
     MFA        MFA in the token (authnmethodsreferences) and, from a HAR, the sign-in method: password, MFA by phone
                (push / code / SMS / call) and its result, passwordless (phone sign-in, passkey, certificate) or SSO
+    AuthnCtx   class URI asked (RequestedAuthnContext) and returned (AuthnContextClassRef), named as in Microsoft's
+               tables; AuthnInstant: fresh sign-in or reused session (cross-checked with ForceAuthn)
     Match      request <-> response: ID/InResponseTo, Entity ID/Audience, ACS URL/Destination, tenant,
                NameID format, AuthnContext, RelayState round trip, clocks
     App        what Entra sent vs what the app got, ACS status, redirect chain, session cookie, login loop, server clock
@@ -151,6 +153,8 @@ function Mfa($name, $msg) { Out-Line ("[MFA]  {0,-26} {1}" -f $name, $msg) 'Blac
 function Force($name, $msg) { Out-Line ("[FORCE] {0,-25} {1}" -f $name, $msg) 'Black' 'Cyan' }
 # Correlation ID / Entra session (to look up in the Sign-in logs): white text on a dark blue background; informational
 function Sess($name, $msg) { Out-Line ("[SESSION] {0,-23} {1}" -f $name, $msg) 'White' 'DarkBlue' }
+# Authentication context (class URI asked / returned, AuthnInstant): black text on a dark yellow background; informational
+function Authn($name, $msg) { Out-Line ("[AUTHN] {0,-25} {1}" -f $name, $msg) 'Black' 'DarkYellow' }
 
 # Mask personal values when -Redact is on
 function Hide-Value([string]$s) {
@@ -247,6 +251,7 @@ function Read-AuthnRequest([string]$xmlText) {
     Issuer       = Val "*[local-name()='Issuer']" $r
     NameIdFormat = Val "*[local-name()='NameIDPolicy']/@Format" $r
     AuthnCtx     = @($r.SelectNodes("*[local-name()='RequestedAuthnContext']/*[local-name()='AuthnContextClassRef']") | ForEach-Object { $_.get_InnerText().Trim() })
+    AuthnCmp     = Val "*[local-name()='RequestedAuthnContext']/@Comparison" $r
     Signed       = [bool]$r.SelectSingleNode("*[local-name()='Signature']")
   }
 }
@@ -704,7 +709,10 @@ if ($HarFile) {
     $ev = [pscustomobject]@{ I = $r.Index; T = $r.Time; S = "3. SAML request ($($r.Binding))"; D = $d; C = 'White' }
     if ($proxy -and $r.Url -notmatch $idpPattern) { $ev.S = "P. SAML request to $($proxy.Vendor)"; $ev.C = 'Magenta' }
     # A request that forces a fresh sign-in stands out: black on cyan, like the [FORCE] lines
-    if ($r.Req -and $r.Req.ForceAuthn -eq 'true') { $ev.D += '  ForceAuthn=true'; $ev.C = 'Black'; $ev | Add-Member B 'Cyan' }
+    $flags = @()
+    if ($r.Req -and $r.Req.ForceAuthn -eq 'true') { $flags += 'ForceAuthn=true' }
+    if ($r.Req -and $r.Req.IsPassive -eq 'true')  { $flags += 'IsPassive=true' }
+    if ($flags.Count) { $ev.D += '  ' + ($flags -join ' '); $ev.C = 'Black'; $ev | Add-Member B 'Cyan' }
     $events += $ev
   }
   foreach ($er in $errs) { $events += [pscustomobject]@{ I = $er.Index; T = $er.Time; S = '!  Entra error'; D = (Short $er.Message 90); C = 'White' } }
@@ -804,6 +812,16 @@ if (-not $reqView) {
     } else {
       Force 'ForceAuthn' ("{0} - Entra can reuse the existing session (this request doesn't force a sign-in)" -f $(if ($fa) { $fa } else { 'not sent' }))
       Force 'If users still re-prompt' "not caused by this request: check Conditional Access 'Sign-in frequency = Every time' in the sign-in log, or a lost session (cookies blocked, private window, 'Stay signed in' = No)"
+    }
+    # IsPassive: sign in silently with the existing session cookie, never show a prompt (Microsoft: single-sign-on-saml-protocol#authnrequest)
+    $ip = [string]$q.IsPassive
+    if ($ip -eq 'true') {
+      Force 'IsPassive' "true - silent sign-in only: Entra uses the existing session and never shows a prompt; no session = no sign-in"
+    } else {
+      Force 'IsPassive' ("{0} - Entra may show a prompt when needed (normal sign-in)" -f $(if ($ip) { $ip } else { 'not sent' }))
+    }
+    if ($fa -eq 'true' -and $ip -eq 'true') {
+      Warn 'ForceAuthn + IsPassive' 'both true' "The request asks Entra to re-authenticate AND not to prompt - these contradict; the sender should set only one"
     }
   }
   if ($q.IsPassive -eq 'true') { Warn 'IsPassive' 'true - Entra must not prompt' "Fails with AADSTS50058 if the user isn't already signed in" }
@@ -1198,6 +1216,114 @@ if ($HarFile -or $x) {
     $ids = "Request ID $($look.RequestId)"
     if ($crid) { $ids += ", Correlation ID $crid" }
     Mfa 'Find it in Sign-in logs' "$ids at $(Fmt $look.Time) -> Authentication Details tab"
+  }
+}
+
+# =====================================================================
+#  5c. Authentication context (informational: black on dark yellow)
+#      Names and rules from Microsoft: single-sign-on-saml-protocol (AuthnRequest + AuthnStatement)
+# =====================================================================
+# The 12 class URIs Entra supports in RequestedAuthnContext, named as in Microsoft's table
+$authnAskable = [ordered]@{
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Kerberos'             = 'Kerberos'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Password'             = 'User name and password'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:PGP'                  = 'PGP Public Key Infrastructure'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:SecureRemotePassword' = 'Secure Remote Password'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:XMLDSig'              = 'XML Digital Signature'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:SPKI'                 = 'Simple public-key infrastructure'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Smartcard'            = 'Smartcard'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:SmartcardPKI'         = 'Smartcard with enclosed private key and a PIN'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:TLSClient'            = 'Transport Layer Security (TLS) client'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Unspecified'          = 'Unspecified'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:X509'                 = 'X.509 certificate'
+  'urn:federation:authentication:windows'                       = 'Integrated Windows authentication'
+}
+# What Entra's returned class means: the Entra sign-in methods Microsoft maps to it ("the strongest method is reflected")
+$authnReturned = @{
+  'Password'                    = 'Password'
+  'PasswordProtectedTransport'  = 'Password (over HTTPS)'
+  'MobileOneFactorUnregistered' = 'Authenticator push, SMS or email (single factor)'
+  'MobileTwoFactorContract'     = 'Authenticator push / SMS / phone call / email with another factor (MFA), or passwordless phone sign-in'
+  'TimeSyncToken'               = 'Authenticator TOTP code or hardware OATH token'
+  'Telephony'                   = 'Phone call (single factor)'
+  'SmartcardPKI'                = 'FIDO2 key, device-bound passkey, Windows Hello for Business, or multi-factor certificate (phishing-resistant MFA)'
+  'SoftwarePKI'                 = 'Synced passkey (phishing-resistant MFA)'
+  'X509'                        = 'Single-factor certificate, or device-based X509'
+  'Kerberos'                    = 'Windows Integrated Authentication (Kerberos)'
+  'Unspecified'                 = "Unspecified - Entra didn't name the method (Microsoft's table lists Temporary Access Pass; seen for other methods too) - see [MFA] for how the user signed in"
+  'windows'                     = 'Integrated Windows authentication'
+}
+# -Returned: name it by Microsoft's "method -> class" table (response); otherwise by the RequestedAuthnContext table (request)
+function Get-AuthnName([string]$uri, [switch]$Returned) {
+  $short = ($uri -split ':')[-1]
+  if ($Returned -and $authnReturned.ContainsKey($short)) { return $authnReturned[$short] }
+  if ($authnAskable.Contains($uri)) { return $authnAskable[$uri] }
+  if ($authnReturned.ContainsKey($short)) { return $authnReturned[$short] }
+  return $short
+}
+
+$aq = if ($req -and $req.Req) { $req } elseif ($reqView -and $reqView.Req) { $reqView } else { $null }
+$authnInstant = $null
+if ($asrt) { $authnInstant = ToTime (Val ".//*[local-name()='AuthnStatement']/@AuthnInstant" $asrt) }
+if (($aq -and $aq.Req.Type -eq 'AuthnRequest') -or $asrt) {
+  $script:area = 'Match'
+  Out-Line ''
+  Out-Line '---- Authentication context ----' 'Black' 'DarkYellow'
+
+  # --- Asked: RequestedAuthnContext in the request to Entra ---
+  if ($aq -and $aq.Req.Type -eq 'AuthnRequest') {
+    $askedList = @($aq.Req.AuthnCtx)
+    if (-not $askedList.Count) {
+      Authn 'Asked (request)' 'not sent - the app accepts any sign-in method (recommended for Entra)'
+    } else {
+      foreach ($u in $askedList) {
+        Authn 'Asked (request)' "$(Get-AuthnName $u)  ($u)"
+        if (-not $authnAskable.Contains($u)) {
+          Warn 'AuthnContext asked' "$u isn't in Microsoft's supported list" "Entra supports 12 class URIs in RequestedAuthnContext (Kerberos, Password, PGP, SecureRemotePassword, XMLDSig, SPKI, Smartcard, SmartcardPKI, TLSClient, Unspecified, X509, urn:federation:authentication:windows) - remove RequestedAuthnContext or use one of these"
+        }
+      }
+      $cmp = [string]$aq.Req.AuthnCmp
+      if (-not $cmp) { Authn 'Comparison' 'not sent (= exact by the SAML standard)' }
+      elseif ($cmp -eq 'exact') { Authn 'Comparison' 'exact' }
+      else { Warn 'Comparison' "$cmp" "Microsoft requires Comparison='exact' when RequestedAuthnContext is sent - change it in the app, or remove RequestedAuthnContext" }
+    }
+  }
+
+  # --- Returned: AuthnContextClassRef + AuthnInstant in Entra's response ---
+  if ($asrt) {
+    if ($authCtx) { Authn 'Returned (response)' "$(Get-AuthnName $authCtx -Returned)  ($authCtx)" }
+    else { Authn 'Returned (response)' 'no AuthnContextClassRef in the assertion' }
+    if ($authnInstant) {
+      $ref = $null; $refName = ''
+      if ($aq -and $aq.Time) { $ref = $aq.Time; $refName = 'the request' }
+      elseif ($aq -and $aq.Req.IssueInstant) { $ref = $aq.Req.IssueInstant; $refName = 'the request' }
+      $toResp = if ($tIss) { [int]($tIss - $authnInstant).TotalSeconds } else { $null }
+      $fresh = $null
+      if ($ref) { $fresh = ($authnInstant -ge $ref.AddMinutes(-2)) }   # 2 min allowance for clock differences
+      elseif ($null -ne $toResp) { $fresh = ($toResp -le 300) }
+      $ago = { param([int]$sec) if ($sec -lt 120) { "${sec}s" } elseif ($sec -lt 7200) { "$([int]($sec / 60)) min" } else { "{0:N1} h" -f ($sec / 3600) } }
+      $when = Fmt $authnInstant
+      if ($fresh -eq $true) {
+        $d = if ($null -ne $toResp) { " ($(& $ago $toResp) before the response)" } else { '' }
+        if ($ref) { Authn 'Authenticated at' "$when - FRESH sign-in during this flow$d" }
+        else      { Authn 'Authenticated at' "$when - RECENT sign-in$d (no request to compare with)" }
+      } elseif ($fresh -eq $false) {
+        if ($ref) { $sec = [int]($ref - $authnInstant).TotalSeconds } else { $sec = $toResp; $refName = 'the response' }
+        Authn 'Authenticated at' "$when - SESSION REUSED: the user signed in $(& $ago $sec) before $refName, no new sign-in"
+      } else {
+        Authn 'Authenticated at' $when
+      }
+      # Cross-check with ForceAuthn (did Entra do what the request asked?)
+      if ($aq -and $aq.Req.ForceAuthn -eq 'true' -and $fresh -eq $false) {
+        Warn 'ForceAuthn not honoured?' 'the request had ForceAuthn=true but the user was not signed in again' "Compare the response's InResponseTo with this request, and check the Sign-in log for this sign-in"
+      } elseif ($aq -and $aq.Req.ForceAuthn -ne 'true' -and $fresh -eq $true) {
+        Authn 'Why fresh' "not forced by the request (ForceAuthn not true) - the user had no Entra session yet, the session had ended, or Conditional Access sign-in frequency asked again"
+      } elseif ($aq -and $aq.Req.ForceAuthn -eq 'true' -and $fresh -eq $true) {
+        Authn 'Why fresh' 'as asked: the request had ForceAuthn=true'
+      }
+    } else {
+      Authn 'Authenticated at' 'no AuthnInstant in the assertion'
+    }
   }
 }
 
