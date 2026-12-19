@@ -223,6 +223,13 @@ function Format-Xml([string]$text) {
   return $sw.ToString()
 }
 
+# SAML booleans are xs:boolean: 'true'/'1' and 'false'/'0' (spaces allowed) - normalise to 'true'/'false', keep anything else as sent
+function ConvertTo-XsBool([string]$v) {
+  $t = $v.Trim()
+  if ($t -eq 'true' -or $t -eq '1') { return 'true' }
+  if ($t -eq 'false' -or $t -eq '0') { return 'false' }
+  return $t
+}
 function Read-AuthnRequest([string]$xmlText) {
   $d = New-SamlXml $xmlText
   $r = $d.DocumentElement
@@ -235,8 +242,8 @@ function Read-AuthnRequest([string]$xmlText) {
     Acs          = $r.GetAttribute('AssertionConsumerServiceURL')
     AcsIndex     = $r.GetAttribute('AssertionConsumerServiceIndex')
     Binding      = $r.GetAttribute('ProtocolBinding')
-    ForceAuthn   = $r.GetAttribute('ForceAuthn')
-    IsPassive    = $r.GetAttribute('IsPassive')
+    ForceAuthn   = ConvertTo-XsBool $r.GetAttribute('ForceAuthn')
+    IsPassive    = ConvertTo-XsBool $r.GetAttribute('IsPassive')
     Issuer       = Val "*[local-name()='Issuer']" $r
     NameIdFormat = Val "*[local-name()='NameIDPolicy']/@Format" $r
     AuthnCtx     = @($r.SelectNodes("*[local-name()='RequestedAuthnContext']/*[local-name()='AuthnContextClassRef']") | ForEach-Object { $_.get_InnerText().Trim() })
