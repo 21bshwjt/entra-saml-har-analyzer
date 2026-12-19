@@ -1207,6 +1207,18 @@ if ($HarFile -or $x) {
     elseif ($pless.Count)                                        { "LIKELY - passwordless sign-in seen, but the token can't confirm it - check the Sign-in logs" }
     else                                                         { "UNKNOWN - check the Sign-in logs (Authentication Details tab)" })
   Mfa 'MFA result' $verdict
+  # multipleauthn also appears when MFA came from a claim (the PRT of a Windows Hello / joined device, or an earlier MFA session).
+  # AuthnInstant can't tell them apart (PRT SSO is also "fresh"); only an MFA prompt or passwordless step in the capture can.
+  if ($HarFile -and $tokMfa -eq $true) {
+    $fresh2 = if ($prompted -and $mDone -ne $false) { "FRESH MFA - done in this capture ($(if ($mMethod) { Get-MfaMethodName $mMethod } else { 'second factor' }))" }
+              elseif ($pless.Count) { "FRESH strong sign-in - passwordless in this capture ($($pless[0].Method)), counts as MFA" }
+              elseif (@($sso | Where-Object { $_.Kind -eq 'DeviceSso' }).Count) { 'FROM A CLAIM - no MFA prompt here; the device PRT (Windows Hello / joined device) carried MFA' }
+              else { 'FROM A CLAIM (likely) - no MFA prompt here: the PRT (Windows Hello / joined device; the HAR may have dropped it) or an earlier MFA session carried MFA' }
+    Mfa 'Fresh MFA or claim?' $fresh2
+    if ($fresh2 -like 'FROM A CLAIM*') {
+      Mfa 'Confirm in Sign-in log' "Authentication Details: 'MFA requirement satisfied by claim in the token' or 'Previously satisfied' = a claim; a method row with 'Success' at this time = fresh MFA"
+    }
+  }
   if ($proxy) { Mfa 'Chained sign-in' "this is Entra's MFA. $($proxy.Vendor) may also run its own MFA - see its System Log" }
 
   # --- Where to prove it: Entra Sign-in logs ---
