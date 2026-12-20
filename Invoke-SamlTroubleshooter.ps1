@@ -9,6 +9,10 @@
     Request    the app's AuthnRequest: Issuer (Entity ID), ACS URL, binding, NameID policy, AuthnContext, signing
     Entra      AADSTS errors on Entra's pages, with the fix and the Request ID to look up in the Sign-in logs
     Response   status, issuer/tenant, audience, destination/recipient, time window, NameID, signatures, cert, claims
+    MFA        MFA in the token (authnmethodsreferences) and, from a HAR, the sign-in method: password, MFA by phone
+               (push / code / SMS / call) and its result, passwordless (phone sign-in, passkey, certificate) or SSO
+    AuthnCtx   class URI asked (RequestedAuthnContext) and returned (AuthnContextClassRef), named as in Microsoft's
+               tables; AuthnInstant: fresh sign-in or reused session (cross-checked with ForceAuthn)
     Match      request <-> response: ID/InResponseTo, Entity ID/Audience, ACS URL/Destination, tenant,
                NameID format, AuthnContext, RelayState round trip, clocks
     App        what Entra sent vs what the app got, ACS status, redirect chain, session cookie, login loop, server clock
@@ -106,6 +110,7 @@ catch { Add-Type -AssemblyName System.Security }
 $dsig = 'http://www.w3.org/2000/09/xmldsig#'
 $inv  = [Globalization.CultureInfo]::InvariantCulture
 $idpPattern = '(?i)^https://(login\.microsoftonline\.(com|us)|login\.microsoft\.com|login\.windows\.net|login\.partner\.microsoftonline\.cn|login\.chinacloudapi\.cn)/'
+$entraIssuerPattern = '^https://sts\.windows\.net/[0-9a-fA-F-]{36}/$'
 
 # =====================================================================
 #  Output helpers
@@ -116,8 +121,9 @@ $script:warns     = 0
 $script:area      = 'General'
 $script:failAreas = [ordered]@{}
 
-function Out-Line([string]$text = '', [string]$color = 'Gray') {
-  Write-Host $text -ForegroundColor $color
+function Out-Line([string]$text = '', [string]$color = 'Gray', [string]$bg = '') {
+  if ($bg) { Write-Host $text -ForegroundColor $color -BackgroundColor $bg }
+  else     { Write-Host $text -ForegroundColor $color }
   $script:lines.Add($text)
 }
 function Write-SamlSection([string]$title, [string]$area) {
@@ -139,6 +145,16 @@ function Warn($name, $msg, $hint) {
   Hint $hint
 }
 function Info($name, $msg) { Out-Line ("[INFO] {0,-26} {1}" -f $name, $msg) 'Gray' }
+# Chained sign-in (app -> proxy IdP such as Okta -> Entra): expected differences, shown in Magenta; never a FAIL or WARN
+function Note($name, $msg) { Out-Line ("[CHAIN] {0,-25} {1}" -f $name, $msg) 'Magenta' }
+# MFA / sign-in method evidence: black text on a green background; informational, never a FAIL or WARN
+function Mfa($name, $msg) { Out-Line ("[MFA]  {0,-26} {1}" -f $name, $msg) 'Black' 'Green' }
+# ForceAuthn (does this request force a fresh sign-in?): black text on a cyan background; informational, never a FAIL or WARN
+function Force($name, $msg) { Out-Line ("[FORCE] {0,-25} {1}" -f $name, $msg) 'Black' 'Cyan' }
+# Correlation ID / Entra session (to look up in the Sign-in logs): white text on a dark blue background; informational
+function Sess($name, $msg) { Out-Line ("[SESSION] {0,-23} {1}" -f $name, $msg) 'White' 'DarkBlue' }
+# Authentication context (class URI asked / returned, AuthnInstant): black text on a dark yellow background; informational
+function Authn($name, $msg) { Out-Line ("[AUTHN] {0,-25} {1}" -f $name, $msg) 'Black' 'DarkYellow' }
 
 # Mask personal values when -Redact is on
 function Hide-Value([string]$s) {
@@ -211,6 +227,13 @@ function Format-Xml([string]$text) {
   return $sw.ToString()
 }
 
+# SAML booleans are xs:boolean: 'true'/'1' and 'false'/'0' (spaces allowed) - normalise to 'true'/'false', keep anything else as sent
+function ConvertTo-XsBool([string]$v) {
+  $t = $v.Trim()
+  if ($t -eq 'true' -or $t -eq '1') { return 'true' }
+  if ($t -eq 'false' -or $t -eq '0') { return 'false' }
+  return $t
+}
 function Read-AuthnRequest([string]$xmlText) {
   $d = New-SamlXml $xmlText
   $r = $d.DocumentElement
@@ -223,13 +246,24 @@ function Read-AuthnRequest([string]$xmlText) {
     Acs          = $r.GetAttribute('AssertionConsumerServiceURL')
     AcsIndex     = $r.GetAttribute('AssertionConsumerServiceIndex')
     Binding      = $r.GetAttribute('ProtocolBinding')
-    ForceAuthn   = $r.GetAttribute('ForceAuthn')
-    IsPassive    = $r.GetAttribute('IsPassive')
+    ForceAuthn   = ConvertTo-XsBool $r.GetAttribute('ForceAuthn')
+    IsPassive    = ConvertTo-XsBool $r.GetAttribute('IsPassive')
     Issuer       = Val "*[local-name()='Issuer']" $r
     NameIdFormat = Val "*[local-name()='NameIDPolicy']/@Format" $r
     AuthnCtx     = @($r.SelectNodes("*[local-name()='RequestedAuthnContext']/*[local-name()='AuthnContextClassRef']") | ForEach-Object { $_.get_InnerText().Trim() })
+    AuthnCmp     = Val "*[local-name()='RequestedAuthnContext']/@Comparison" $r
     Signed       = [bool]$r.SelectSingleNode("*[local-name()='Signature']")
   }
+}
+
+# Issuer of a SAMLResponse value (the assertion's, else the response's); '' if it can't be read
+function Get-SamlIssuer([string]$value) {
+  try {
+    $d = New-SamlXml (ConvertFrom-SamlValue $value)
+    $a = $d.SelectSingleNode("//*[local-name()='Assertion']")
+    if ($a) { $i = Val "*[local-name()='Issuer']" $a; if ($i) { return $i } }
+    return (Val "/*/*[local-name()='Issuer']" $d)
+  } catch { return '' }
 }
 
 # ---------- Certificate helpers ----------
@@ -350,6 +384,7 @@ $aadsts = @{
   '750054' = "SAMLRequest missing: the app must send it as a query string (HTTP-Redirect) or form field (HTTP-POST)"
   '50076'  = "MFA required (Conditional Access or per-user MFA) - the user must complete MFA"
   '50079'  = "The user must register for MFA"
+  '50074'  = "Strong authentication (MFA) required - the user must complete MFA"
   '53003'  = "Blocked by Conditional Access - open the sign-in log entry > Conditional Access tab to see which policy"
   '50020'  = "The user's account isn't in this tenant - invite them as a guest or use a tenant account"
   '50058'  = "Silent sign-in (IsPassive=true) but the user isn't signed in - remove IsPassive from the app's request"
@@ -362,9 +397,12 @@ $aadsts = @{
 #  1. Read the inputs
 # =====================================================================
 $entries = @(); $reqs = @(); $forms = @(); $posts = @(); $errs = @(); $appRedirects = @(); $idpPages = @()
+$sessIds = @()   # correlation IDs (and page request IDs) seen on Entra's pages
+$mfaEv = @()     # sign-in method evidence (password, MFA prompt/result, passwordless, device SSO) for the MFA section
 $withBody = 0
 $responseText = ''; $respSource = ''
 $post = $null; $form = $null; $notSent = $false
+$proxy = $null   # set only for a chained sign-in: app -> proxy IdP (e.g. Okta) -> Entra
 
 if ($HarFile) {
   if (-not (Test-Path -LiteralPath $HarFile)) { throw "HAR file not found: $HarFile" }
@@ -385,6 +423,12 @@ if ($HarFile) {
     if ($isIdp) {
       $rid = Get-Header $e.response 'x-ms-request-id' | Select-Object -First 1
       if ($rid) { $idpPages += [pscustomobject]@{ Index = $i; Time = $time; Url = $url; RequestId = $rid } }
+      # Correlation ID (and the page "sessionId", which is really its request ID), from the settings Entra builds into its pages
+      if ($body) {
+        $sid = [regex]::Match($body, '"sessionId"\s*:\s*"([0-9a-fA-F-]{36})"').Groups[1].Value
+        $cid = [regex]::Match($body, '"correlationId"\s*:\s*"([0-9a-fA-F-]{36})"').Groups[1].Value
+        if ($sid -or $cid) { $sessIds += [pscustomobject]@{ Index = $i; Time = $time; SessionId = $sid; CorrelationId = $cid } }
+      }
     }
 
     # Step 2: the app sends the browser to Entra
@@ -439,6 +483,44 @@ if ($HarFile) {
       }
     }
 
+    # Sign-in method evidence (MFA section). Only names and results are kept - never a password or code.
+    $ev = $null
+    $reqText = [string]$e.request.postData.text
+    if ($isIdp -and $url -match '(?i)/SAS/(BeginAuth|EndAuth|ProcessAuth)') {
+      $kind = $Matches[1]
+      $mid  = [regex]::Match($reqText + ' ' + $body, '"AuthMethodId"\s*:\s*"([^"]+)"').Groups[1].Value
+      if (-not $mid) { $mid = Unesc (Get-FormParam $e 'mfaAuthMethod') }
+      $ev = [pscustomobject]@{ Kind = $kind; Method = $mid
+            Result = [regex]::Match($body, '"ResultValue"\s*:\s*"([^"]+)"').Groups[1].Value
+            Success = [regex]::Match($body, '"Success"\s*:\s*(true|false)').Groups[1].Value }
+    } elseif ($isIdp -and $url -match '(?i)/fido/' -and [int]$e.response.status -lt 400) {
+      # Only an accepted passkey call counts (a 4xx is a failed / cancelled attempt)
+      $ev = [pscustomobject]@{ Kind = 'Fido'; Method = 'Passkey / FIDO2 security key'; Result = ''; Success = '' }
+    } elseif ($url -match '(?i)^https://[^/]*certauth\.login\.microsoftonline\.' -and [int]$e.response.status -lt 400) {
+      $ev = [pscustomobject]@{ Kind = 'Cert'; Method = 'Certificate (CBA / smart card)'; Result = ''; Success = '' }
+    } elseif ($url -match '(?i)^https://autologon\.microsoftazuread-sso\.com/' -and [int]$e.response.status -eq 200) {
+      # Seamless SSO probe: 401 = not available / Kerberos ticket not sent; only 200 means it worked
+      $ev = [pscustomobject]@{ Kind = 'Kerberos'; Method = 'Seamless SSO (Kerberos, domain-joined PC)'; Result = ''; Success = '' }
+    } elseif ($isIdp -and $method -eq 'POST' -and (Get-FormParam $e 'psRNGCSLK')) {
+      $ev = [pscustomobject]@{ Kind = 'PhoneSignIn'; Method = 'Authenticator phone sign-in (passwordless)'; Result = ''; Success = '' }
+    } elseif ($isIdp -and $method -eq 'POST' -and (Get-FormParam $e 'passwd')) {
+      $ev = [pscustomobject]@{ Kind = 'Password'; Method = 'Password typed'; Result = ''; Success = '' }
+    } elseif ($isIdp -and $body -and $body -match '"urlBeginAuth"\s*:') {
+      $ev = [pscustomobject]@{ Kind = 'MfaPage'; Method = [regex]::Match($body, '"authMethodId"\s*:\s*"([^"]+)"[^}]*"isDefault"\s*:\s*true').Groups[1].Value; Result = ''; Success = '' }
+    } elseif (-not $isIdp -and $url -match '(?i)okta.*(/api/v1/authn/factors/[^/]+/verify|/idp/idx/challenge/answer|/idp/idx/authenticators/poll)') {
+      $ev = [pscustomobject]@{ Kind = 'ProxyMfa'; Method = 'MFA at the proxy IdP (Okta)'; Result = [string]$e.response.status; Success = '' }
+    }
+    if (-not $ev -and $isIdp) {
+      # Device SSO: the browser sent the device's Primary Refresh Token (Windows Hello / Entra-joined device)
+      $prt = @($e.request.headers) + @($e.request.cookies) | Where-Object { $_ -and $_.name -ieq 'x-ms-RefreshTokenCredential' }
+      if ($prt) { $ev = [pscustomobject]@{ Kind = 'DeviceSso'; Method = 'Device SSO (PRT: Windows Hello / Entra-joined device)'; Result = ''; Success = '' } }
+    }
+    if ($ev) {
+      $ev | Add-Member Index $i; $ev | Add-Member Time $time
+      $ev | Add-Member RequestId (Get-Header $e.response 'x-ms-request-id' | Select-Object -First 1)
+      $mfaEv += $ev
+    }
+
     # Entra error pages (AADSTS)
     if ($isIdp -and $body) {
       $msg = ''
@@ -470,6 +552,26 @@ if ($HarFile) {
   # Pick the response: the last ACS POST (the completed login), else Entra's form if it was never POSTed
   if ($posts.Count) {
     $post = $posts[-1]
+    # Chained sign-in (e.g. Palo Alto CLM: app -> Okta -> Entra -> Okta -> app): the HAR has POSTs issued by Entra
+    # AND by the proxy IdP. Check the Entra leg; the proxy -> app leg goes to 'Downstream'.
+    # Only when both kinds are present - with Entra POSTs only (the normal case) the pick above stands.
+    if ($posts.Count -gt 1) {
+      $byIssuer  = @($posts | ForEach-Object { [pscustomobject]@{ P = $_; Issuer = (Get-SamlIssuer $_.Value) } })
+      $fromEntra = @($byIssuer | Where-Object { $_.Issuer -match $entraIssuerPattern })
+      $fromOther = @($byIssuer | Where-Object { $_.Issuer -and $_.Issuer -notmatch $entraIssuerPattern })
+      if ($fromEntra.Count -and $fromOther.Count) {
+        $post = $fromEntra[-1].P
+        $down = @($fromOther | Where-Object { $_.P.Index -gt $post.Index })
+        if (-not $down.Count) { $down = $fromOther }
+        $pHost = ''; try { $pHost = ([Uri]$post.Url).Host } catch { }
+        $allIss = ($down | ForEach-Object { $_.Issuer }) -join ' '
+        $vendor = if ($allIss -match '(?i)okta\.com') { 'Okta' } elseif ($allIss -match '(?i)keycloak|/realms/') { 'Keycloak' } elseif ($allIss -match '(?i)ping') { 'Ping' } elseif ($allIss -match '(?i)auth0') { 'Auth0' } else { 'proxy IdP' }
+        $proxy = [pscustomobject]@{
+          Vendor = $vendor; Host = $pHost; Name = $(if ($pHost) { "$vendor ($pHost)" } else { $vendor })
+          Posts  = @($down | ForEach-Object { $_.P }); Issuers = @($down | ForEach-Object { $_.Issuer } | Select-Object -Unique)
+        }
+      }
+    }
     $respSource = "ACS POST (HAR entry #$($post.Index))"
     $pn = Norm $post.Value
     $form = $forms | Where-Object { (Norm $_.Value) -eq $pn } | Select-Object -Last 1
@@ -571,6 +673,10 @@ if ($HarFile) {
   Info 'Found' ("{0} SAML request(s), {1} Entra error(s), {2} Entra response page(s), {3} ACS POST(s)" -f $reqs.Count, $errs.Count, $forms.Count, $posts.Count)
 }
 if ($respSource) { Info 'Response from' $respSource }
+if ($proxy) {
+  Note 'Chained sign-in' "app -> $($proxy.Name) -> Entra -> $($proxy.Vendor) -> app"
+  Note 'Checked below' "the Entra leg ($($proxy.Vendor) <-> Entra). The $($proxy.Vendor) -> app leg is in 'Downstream'"
+}
 $fileReq = $reqs | Where-Object { $_.Index -lt 0 } | Select-Object -Last 1
 if ($fileReq) { Info 'Request from' $fileReq.Url }
 foreach ($n in $script:inputNotes) { Warn 'Input' $n $null }
@@ -582,13 +688,34 @@ if ($HarFile) {
     Warn 'HAR content' 'no response bodies saved' "Save with 'Save all as HAR WITH CONTENT' - without it Entra errors and Entra's response page can't be read"
   }
   $events = @()
-  foreach ($a in $appRedirects) { $events += [pscustomobject]@{ I = $a.Index; T = $a.Time; S = '2. App -> Entra'; D = "$($a.Status) $(Short $a.Url 70)" } }
+  # Chained sign-in: steps of the proxy IdP <-> app leg are labelled 'P.' and shown in Magenta
+  $pPostIdx = @(); $pValues = @(); $pChainIdx = @()
+  if ($proxy) {
+    $pPostIdx = @($proxy.Posts | ForEach-Object { $_.Index })
+    $pValues  = @($proxy.Posts | ForEach-Object { Norm $_.Value })
+    foreach ($pp in $proxy.Posts) { $pChainIdx += @(Get-RedirectChain $pp.Index | Where-Object { $_.Index -ge 0 } | ForEach-Object { $_.Index }) }
+  }
+  foreach ($a in $appRedirects) {
+    $ev = [pscustomobject]@{ I = $a.Index; T = $a.Time; S = '2. App -> Entra'; D = "$($a.Status) $(Short $a.Url 70)"; C = 'White' }
+    if ($proxy) {
+      $al = Get-Header $entries[$a.Index].response 'location' | Select-Object -First 1
+      if ($al -notmatch $idpPattern) { $ev.S = "P. App -> $($proxy.Vendor)"; $ev.C = 'Magenta' }
+    }
+    $events += $ev
+  }
   foreach ($r in $reqs) {
     if ($r.Index -lt 0) { continue }
     $d = if ($r.Req) { "Issuer=$($r.Req.Issuer)  ID=$($r.Req.ID)" } else { "could not decode: $($r.ParseError)" }
-    $events += [pscustomobject]@{ I = $r.Index; T = $r.Time; S = "3. SAML request ($($r.Binding))"; D = $d }
+    $ev = [pscustomobject]@{ I = $r.Index; T = $r.Time; S = "3. SAML request ($($r.Binding))"; D = $d; C = 'White' }
+    if ($proxy -and $r.Url -notmatch $idpPattern) { $ev.S = "P. SAML request to $($proxy.Vendor)"; $ev.C = 'Magenta' }
+    # A request that forces a fresh sign-in stands out: black on cyan, like the [FORCE] lines
+    $flags = @()
+    if ($r.Req -and $r.Req.ForceAuthn -eq 'true') { $flags += 'ForceAuthn=true' }
+    if ($r.Req -and $r.Req.IsPassive -eq 'true')  { $flags += 'IsPassive=true' }
+    if ($flags.Count) { $ev.D += '  ' + ($flags -join ' '); $ev.C = 'Black'; $ev | Add-Member B 'Cyan' }
+    $events += $ev
   }
-  foreach ($er in $errs) { $events += [pscustomobject]@{ I = $er.Index; T = $er.Time; S = '!  Entra error'; D = (Short $er.Message 90) } }
+  foreach ($er in $errs) { $events += [pscustomobject]@{ I = $er.Index; T = $er.Time; S = '!  Entra error'; D = (Short $er.Message 90); C = 'White' } }
   foreach ($f in $forms) {
     $d = ''
     try {
@@ -596,34 +723,41 @@ if ($HarFile) {
       $st = (Val "/*/*[local-name()='Status']/*[local-name()='StatusCode']/@Value" $fx) -replace '.*:', ''
       $d = "Status=$st  InResponseTo=$(Val '/*/@InResponseTo' $fx)  -> $(Short $f.Action 50)"
     } catch { $d = 'could not decode' }
-    $events += [pscustomobject]@{ I = $f.Index; T = $f.Time; S = '5. Entra sent SAMLResponse'; D = $d }
+    $ev = [pscustomobject]@{ I = $f.Index; T = $f.Time; S = '5. Entra sent SAMLResponse'; D = $d; C = 'White' }
+    if ($proxy -and $pValues -contains (Norm $f.Value)) { $ev.S = "P. $($proxy.Vendor) sent SAMLResponse"; $ev.C = 'Magenta' }
+    $events += $ev
   }
   foreach ($p in $posts) {
     $l = Get-Header $p.Entry.response 'location' | Select-Object -First 1
     $d = "$(Short $p.Url 60) -> $($p.Entry.response.status)"
     if ($l) { $d += " -> $(Short $l 40)" }
-    $events += [pscustomobject]@{ I = $p.Index; T = $p.Time; S = '6. POST to ACS'; D = $d }
+    $ev = [pscustomobject]@{ I = $p.Index; T = $p.Time; S = '6. POST to ACS'; D = $d; C = 'White' }
+    if ($proxy -and $pPostIdx -contains $p.Index) { $ev.S = 'P. POST to app ACS'; $ev.C = 'Magenta' }
+    $events += $ev
   }
   $chain = @()
   if ($post) {
     $chain = @(Get-RedirectChain $post.Index)
     foreach ($h in $chain) {
-      if ($h.Index -ge 0) { $events += [pscustomobject]@{ I = $h.Index; T = (ToTime $entries[$h.Index].startedDateTime); S = '7. App redirect'; D = "$($h.Status) $(Short $h.Url 70)" } }
+      if ($h.Index -ge 0) { $events += [pscustomobject]@{ I = $h.Index; T = (ToTime $entries[$h.Index].startedDateTime); S = '7. App redirect'; D = "$($h.Status) $(Short $h.Url 70)"; C = 'White' } }
     }
+  }
+  foreach ($ci in $pChainIdx) {
+    $events += [pscustomobject]@{ I = $ci; T = (ToTime $entries[$ci].startedDateTime); S = 'P. App redirect'; D = "$($entries[$ci].response.status) $(Short ([string]$entries[$ci].request.url) 70)"; C = 'Magenta' }
   }
   if ($events.Count -eq 0) {
     Info 'Timeline' 'no SAML traffic found in the HAR'
   }
   foreach ($ev in ($events | Sort-Object I)) {
     $ts = if ($ev.T) { '{0:HH:mm:ss}' -f $ev.T.UtcDateTime } else { '--:--:--' }
-    Out-Line ("  {0}  #{1,-4} {2,-28} {3}" -f $ts, $ev.I, $ev.S, $ev.D) 'White'
+    Out-Line ("  {0}  #{1,-4} {2,-28} {3}" -f $ts, $ev.I, $ev.S, $ev.D) $ev.C ([string]$ev.B)
   }
 }
 
 # =====================================================================
 #  3. SAML request (app -> Entra)
 # =====================================================================
-Write-SamlSection 'SAML request (app -> Entra, step 3)' 'Request'
+Write-SamlSection "SAML request ($(if ($proxy) { $proxy.Vendor } else { 'app' }) -> Entra, step 3)" 'Request'
 $q = $null
 if (-not $reqView) {
   if ($inResp -and -not $HarFile) {
@@ -666,7 +800,30 @@ if (-not $reqView) {
   $nf = if ($q.NameIdFormat) { $q.NameIdFormat -replace '.*:', '' } else { '(any)' }
   Info 'NameID format asked' $nf
   if ($q.AuthnCtx.Count) { Info 'AuthnContext asked' (($q.AuthnCtx | ForEach-Object { $_ -replace '.*:', '' }) -join ', ') }
-  if ($q.ForceAuthn -eq 'true') { Info 'ForceAuthn' 'true - Entra asks for credentials every time' }
+  if ($q.Type -eq 'AuthnRequest') {
+    # ForceAuthn is set by whoever sends this request (the app, or the proxy IdP in a chained sign-in) - Entra has no switch for it
+    $fa = [string]$q.ForceAuthn
+    if ($fa -eq 'true') {
+      Force 'ForceAuthn' 'true - this request forces a fresh sign-in: Entra ignores the existing session and asks for credentials'
+      $setBy = if ($q.Issuer -match '(?i)keycloak|/realms/') { "Keycloak (Issuer $($q.Issuer)): its SAML identity provider setting 'Force Authentication'" }
+               elseif ($proxy) { "$($proxy.Vendor): its identity provider settings for Entra (not the Entra app)" }
+               else { "the app's SSO settings (look for 'Force authentication' / 'Force re-login'), not the Entra app" }
+      Force 'Set by' $setBy
+    } else {
+      Force 'ForceAuthn' ("{0} - Entra can reuse the existing session (this request doesn't force a sign-in)" -f $(if ($fa) { $fa } else { 'not sent' }))
+      Force 'If users still re-prompt' "not caused by this request: check Conditional Access 'Sign-in frequency = Every time' in the sign-in log, or a lost session (cookies blocked, private window, 'Stay signed in' = No)"
+    }
+    # IsPassive: sign in silently with the existing session cookie, never show a prompt (Microsoft: single-sign-on-saml-protocol#authnrequest)
+    $ip = [string]$q.IsPassive
+    if ($ip -eq 'true') {
+      Force 'IsPassive' "true - silent sign-in only: Entra uses the existing session and never shows a prompt; no session = no sign-in"
+    } else {
+      Force 'IsPassive' ("{0} - Entra may show a prompt when needed (normal sign-in)" -f $(if ($ip) { $ip } else { 'not sent' }))
+    }
+    if ($fa -eq 'true' -and $ip -eq 'true') {
+      Warn 'ForceAuthn + IsPassive' 'both true' "The request asks Entra to re-authenticate AND not to prompt - these contradict; the sender should set only one"
+    }
+  }
   if ($q.IsPassive -eq 'true') { Warn 'IsPassive' 'true - Entra must not prompt' "Fails with AADSTS50058 if the user isn't already signed in" }
   if ($reqView.UrlSigned -or $q.Signed) {
     $alg = if ($reqView.SigAlg) { $reqView.SigAlg -replace '.*#', '' } else { 'embedded' }
@@ -678,8 +835,26 @@ if (-not $reqView) {
   if ($reqView.RelayState) { Info 'RelayState sent' (Short $reqView.RelayState 70) }
 }
 $issuers = @($reqs | Where-Object { $_.Req -and $_.Req.Issuer } | ForEach-Object { $_.Req.Issuer } | Select-Object -Unique)
-if ($issuers.Count -gt 1) {
+if ($proxy -and $issuers.Count -gt 1) {
+  # Chained sign-in: the app's request to the proxy and the proxy's request to Entra carry different Issuers - expected.
+  # Only requests that went to Entra must agree with each other.
+  $toEntra = @($reqs | Where-Object { $_.Req -and $_.Req.Issuer -and $_.Url -match $idpPattern } | ForEach-Object { $_.Req.Issuer } | Select-Object -Unique)
+  $toProxy = @($issuers | Where-Object { $toEntra -notcontains $_ })
+  if ($toEntra.Count -gt 1) {
+    Warn 'Different Entity IDs' ($toEntra -join '  |  ') "Requests sent to Entra used more than one Issuer. Only one matches the Entra app's Identifier - the config changed during the capture, or two apps are involved"
+  }
+  if ($toEntra.Count) { Note 'Issuer sent to Entra' "$($toEntra -join '  |  ')  (= Entra app Identifier)" }
+  if ($toProxy.Count) { Note "Issuer sent to $($proxy.Vendor)" "$($toProxy -join '  |  ')  (the app's Entity ID at $($proxy.Vendor), not in Entra - expected)" }
+} elseif ($issuers.Count -gt 1) {
   Warn 'Different Entity IDs' ($issuers -join '  |  ') "Requests in this capture used more than one Issuer. Only one matches the Entra app's Identifier - the app's config changed during the capture, or two apps are involved"
+}
+if ($proxy) {
+  # Chained sign-in: the app's own request to the proxy. Its ForceAuthn only forces a sign-in at the proxy, not at Entra.
+  foreach ($pr in @($reqs | Where-Object { $_.Index -ge 0 -and $_.Req -and $_.Url -notmatch $idpPattern })) {
+    $pfa = [string]$pr.Req.ForceAuthn
+    if (-not $pfa) { $pfa = 'not sent' }
+    Force "ForceAuthn to $($proxy.Vendor)" "$pfa (#$($pr.Index), the app's request) - forces a sign-in at $($proxy.Vendor) only; Entra follows the request above"
+  }
 }
 
 # =====================================================================
@@ -726,11 +901,35 @@ if (-not $HarFile) {
 if ($form -and $form.RequestId) {
   Info 'Sign-in log Request ID' "$($form.RequestId) (the page that issued the response, $(Fmt $form.Time))"
 }
+# Correlation ID(s): one per sign-in flow at Entra - the key to find the attempt in the Sign-in logs.
+# Note: the "sessionId" on Entra's pages is NOT the browser session - it equals that page's x-ms-request-id.
+$cList = @($sessIds | Where-Object { $_.CorrelationId } | Group-Object CorrelationId | ForEach-Object {
+  $g = @($_.Group | Sort-Object Index)
+  [pscustomobject]@{ Id = $_.Name; First = $g[0]; Last = $g[-1]; Pages = $g.Count }
+} | Sort-Object { $_.First.Index })
+foreach ($cv in $cList) {
+  $span = if ($cv.Pages -gt 1) { "#$($cv.First.Index)-#$($cv.Last.Index), $($cv.Pages) Entra pages" } else { "#$($cv.First.Index)" }
+  Sess 'Correlation ID' "$($cv.Id)  ($span, from $(Fmt $cv.First.Time))"
+}
+if ($cList.Count -gt 1) { Sess 'Sign-in flows' "$($cList.Count) - Entra started more than one flow (a restart, reload or redirect); the last one is the attempt that counts" }
+if ($HarFile -and $withBody -gt 0 -and $idpPages.Count -and -not $cList.Count) { Sess 'Correlation ID' 'not found on Entra pages in this capture' }
+# The real Entra session lives in the ESTSAUTH / ESTSAUTHPERSISTENT cookies (a token: never printed)
+$estsSeen = $false
+if ($HarFile) {
+  foreach ($en in $entries) {
+    if ([string]$en.request.url -notmatch $idpPattern) { continue }
+    $ckNames = @(@($en.request.cookies) + @($en.response.cookies) | Where-Object { $_ } | ForEach-Object { [string]$_.name })
+    $ckNames += @((Get-Header $en.request 'cookie') -split ';' | ForEach-Object { ($_ -split '=', 2)[0].Trim() })
+    if ($ckNames -match '^ESTSAUTH') { $estsSeen = $true; break }
+  }
+  if ($estsSeen) { Sess 'Entra session' "ESTSAUTH cookie present in this HAR (a live session token - not printed; don't share this HAR)" }
+  else { Sess 'Entra session' "session cookie not in this HAR (removed when saved, normal) - find the session via the Correlation ID in the Sign-in logs" }
+}
 
 # =====================================================================
 #  5. SAML response
 # =====================================================================
-Write-SamlSection 'SAML response (Entra -> app, step 5)' 'Response'
+Write-SamlSection "SAML response (Entra -> $(if ($proxy) { $proxy.Vendor } else { 'app' }), step 5)" 'Response'
 $asrt = $null; $audience = ''; $dest = ''; $recip = ''; $tenant = ''; $thumbs = @()
 $sigInfo = @()   # each signature in the response, with the certificate it carries (for the Entra <-> app check)
 $tIss = $null; $tBef = $null; $tAft = $null; $nameIdFmt = ''; $authCtx = ''
@@ -898,6 +1097,249 @@ if (-not $x) {
 }
 
 # =====================================================================
+#  5b. MFA / sign-in method (informational: black on green, never a FAIL or WARN)
+#      Token evidence: the authnmethodsreferences claim (and AuthnContextClassRef).
+#      Capture evidence: Entra's MFA calls (SAS/BeginAuth, EndAuth, ProcessAuth), passwordless and SSO traces.
+# =====================================================================
+if ($HarFile -or $x) {
+  $script:area = 'Response'
+  Out-Line ''
+  Out-Line '---- MFA / sign-in method ----' 'Black' 'Green'
+
+  function Get-MfaMethodName([string]$id) {
+    switch -regex ($id) {
+      '^PhoneAppNotification$' { return 'phone: Authenticator push' }
+      '^PhoneAppOTP$'          { return 'phone: Authenticator code' }
+      'SMS'                    { return 'phone: SMS code' }
+      'Voice'                  { return 'phone: call' }
+      'OTP|Oath|Token'         { return 'OATH / hardware token code' }
+      default                  { return $id }
+    }
+  }
+
+  # --- Token: authnmethodsreferences ---
+  $amr = @()
+  if ($asrt) {
+    foreach ($a in @($asrt.SelectNodes(".//*[local-name()='Attribute']"))) {
+      if ($a.GetAttribute('Name') -match '(?i)authnmethodsreferences$') {
+        $amr += @($a.SelectNodes("*[local-name()='AttributeValue']") | ForEach-Object { ($_.get_InnerText().Trim().TrimEnd('/') -split '/')[-1] })
+      }
+    }
+  }
+  $tokMfa = $null   # $true / $false / $null (unknown)
+  if ($amr.Count) {
+    $tokMfa = [bool]($amr -match '(?i)multipleauthn|^mfa$|ngcmfa')
+    Mfa 'MFA in token' ("{0} - authnmethodsreferences: {1}" -f $(if ($tokMfa) { 'YES' } else { 'NO' }), ($amr -join ', '))
+  } elseif ($authCtx -match '(?i)MultiFactor|mfa') {
+    $tokMfa = $true
+    Mfa 'MFA in token' "YES - AuthnContextClassRef: $($authCtx -replace '.*:', '')"
+  } elseif ($asrt) {
+    Mfa 'MFA in token' 'UNKNOWN - no authnmethodsreferences claim in this token'
+  } elseif ($encrypted) {
+    Mfa 'MFA in token' 'UNKNOWN - the assertion is encrypted (token encryption is on)'
+  } else {
+    Mfa 'MFA in token' 'UNKNOWN - no readable token in this capture'
+  }
+
+  # --- Capture: what the user actually did ---
+  $sas      = @($mfaEv | Where-Object { $_.Kind -in 'BeginAuth', 'EndAuth', 'ProcessAuth' })
+  $mfaPage  = $mfaEv | Where-Object { $_.Kind -eq 'MfaPage' } | Select-Object -First 1
+  $pwTyped  = [bool]($mfaEv | Where-Object { $_.Kind -eq 'Password' })
+  $pless    = @($mfaEv | Where-Object { $_.Kind -in 'PhoneSignIn', 'Fido', 'Cert' } | Sort-Object Kind -Unique)
+  $sso      = @($mfaEv | Where-Object { $_.Kind -in 'DeviceSso', 'Kerberos' } | Sort-Object Kind -Unique)
+  $proxyMfa = @($mfaEv | Where-Object { $_.Kind -eq 'ProxyMfa' })
+
+  $mMethod = (@($sas | Where-Object { $_.Method }) | Select-Object -Last 1).Method
+  if (-not $mMethod -and $mfaPage) { $mMethod = $mfaPage.Method }
+  $endAuth = @($sas | Where-Object { $_.Kind -eq 'EndAuth' -and $_.Result }) | Select-Object -Last 1
+  $mDone = $null    # $true completed / $false failed / $null unknown
+  if ($endAuth) { $mDone = ($endAuth.Result -eq 'Success') }
+  elseif (@($sas | Where-Object { $_.Kind -eq 'ProcessAuth' }).Count) { $mDone = $true }
+  $prompted = [bool]($sas.Count -or $mfaPage)
+
+  if (-not $HarFile) {
+    Mfa 'Capture' 'no HAR - only the token was checked. Add -HarFile to see the method (phone, passwordless, SSO)'
+  } else {
+    Mfa 'Password' $(if ($pwTyped) { 'typed in this capture' } else { 'not typed in this capture' })
+  }
+  if (-not $HarFile) { }
+  elseif ($prompted) {
+    $res = if ($mDone -eq $true) { 'Success' } elseif ($mDone -eq $false) { "FAILED ($($endAuth.Result))" } else { 'result not in the capture' }
+    $first = @($sas) + @($mfaPage) | Where-Object { $_ } | Sort-Object Index | Select-Object -First 1
+    Mfa 'MFA prompt in capture' ("YES - {0}, result: {1}  (#{2})" -f $(if ($mMethod) { "$(Get-MfaMethodName $mMethod) ($mMethod)" } else { 'method not in the capture' }), $res, $first.Index)
+  } else {
+    Mfa 'MFA prompt in capture' 'NO - no MFA prompt (SAS/BeginAuth/EndAuth) seen'
+  }
+  foreach ($p in $pless) { Mfa 'Passwordless' "$($p.Method)  (#$($p.Index))" }
+  foreach ($s in $sso)   { Mfa 'Single sign-on' "$($s.Method)  (#$($s.Index))" }
+  $polErr = @($errs | Where-Object { $_.Code -in '50072', '50074', '50076', '50079' })
+  foreach ($pe in $polErr) { Mfa 'Asked by policy' "AADSTS$($pe.Code): Conditional Access / per-user MFA asked for MFA  (#$($pe.Index))" }
+  if ($proxyMfa.Count) { Mfa "MFA at $(if ($proxy) { $proxy.Vendor } else { 'Okta' })" "factor verify calls seen ($($proxyMfa.Count)) - the proxy's own MFA, separate from Entra's" }
+
+  # --- Sign-in method: what kind of sign-in this was ---
+  $kindText = $(
+    if (-not $HarFile) { 'Not visible without a HAR' }
+    elseif ($pless | Where-Object { $_.Kind -eq 'PhoneSignIn' }) { 'Passwordless - Authenticator phone sign-in (counts as MFA)' }
+    elseif ($pless | Where-Object { $_.Kind -eq 'Fido' })   { 'Passwordless - passkey / FIDO2 key (counts as MFA)' }
+    elseif ($pless | Where-Object { $_.Kind -eq 'Cert' })   { 'Certificate-based sign-in (MFA if CBA is set to multi-factor)' }
+    elseif ($prompted -and $mDone -ne $false)               { "Password + MFA ($(if ($mMethod) { Get-MfaMethodName $mMethod } else { 'second factor' }))" }
+    elseif ($prompted)                                      { 'Password + MFA attempted, MFA FAILED' }
+    elseif ($sso -and $tokMfa)                              { 'Single sign-on with an MFA session (e.g. Windows Hello / PRT) - no prompt needed' }
+    elseif ($sso)                                           { 'Single sign-on (no prompt)' }
+    elseif ($pwTyped -and $tokMfa)                              { 'Password, MFA already satisfied (earlier session / remembered device)' }
+    elseif ($pwTyped)                                           { 'Password only' }
+    elseif ($tokMfa)                                        { 'Existing session that already had MFA (no prompt in this capture)' }
+    else                                                    { 'Not visible in this capture' })
+  Mfa 'Sign-in method' $kindText
+
+  # --- Result: is MFA confirmed? ---
+  $verdict = $(
+    if (-not $HarFile -and $tokMfa -eq $true)                    { 'CONFIRMED - the token says MFA (add -HarFile to see how it was done)' }
+    elseif (-not $HarFile -and $tokMfa -eq $false)               { 'NOT APPLIED - this token was issued without MFA' }
+    elseif (-not $HarFile)                                       { 'UNKNOWN - check the Sign-in logs (Authentication Details tab)' }
+    elseif ($tokMfa -eq $true -and $prompted -and $mDone -ne $false) { 'CONFIRMED - MFA was prompted and completed in this sign-in, and the token says MFA' }
+    elseif ($tokMfa -eq $true -and $pless.Count)                 { 'CONFIRMED - passwordless sign-in, and the token says MFA' }
+    elseif ($tokMfa -eq $true)                                   { 'CONFIRMED (satisfied, not prompted now) - the token says MFA; it came from an earlier MFA session, a remembered device, Windows Hello/PRT, or a federated IdP' }
+    elseif ($tokMfa -eq $false -and $prompted)                   { "MISMATCH - MFA was prompted in the capture, but this token doesn't say MFA (maybe another sign-in) - check the Sign-in logs" }
+    elseif ($tokMfa -eq $false)                                  { 'NOT APPLIED - this token was issued without MFA' }
+    elseif ($prompted -and $mDone -eq $true)                     { "LIKELY - MFA completed in the capture, but the token can't confirm it - check the Sign-in logs" }
+    elseif ($prompted -and $mDone -eq $false)                    { "NOT COMPLETED - MFA failed ($($endAuth.Result))" }
+    elseif ($pless.Count)                                        { "LIKELY - passwordless sign-in seen, but the token can't confirm it - check the Sign-in logs" }
+    else                                                         { "UNKNOWN - check the Sign-in logs (Authentication Details tab)" })
+  Mfa 'MFA result' $verdict
+  # multipleauthn also appears when MFA came from a claim (the PRT of a Windows Hello / joined device, or an earlier MFA session).
+  # AuthnInstant can't tell them apart (PRT SSO is also "fresh"); only an MFA prompt or passwordless step in the capture can.
+  if ($HarFile -and $tokMfa -eq $true) {
+    $fresh2 = if ($prompted -and $mDone -ne $false) { "FRESH MFA - done in this capture ($(if ($mMethod) { Get-MfaMethodName $mMethod } else { 'second factor' }))" }
+              elseif ($pless.Count) { "FRESH strong sign-in - passwordless in this capture ($($pless[0].Method)), counts as MFA" }
+              elseif (@($sso | Where-Object { $_.Kind -eq 'DeviceSso' }).Count) { 'FROM A CLAIM - no MFA prompt here; the device PRT (Windows Hello / joined device) carried MFA' }
+              else { 'FROM A CLAIM (likely) - no MFA prompt here: the PRT (Windows Hello / joined device; the HAR may have dropped it) or an earlier MFA session carried MFA' }
+    Mfa 'Fresh MFA or claim?' $fresh2
+    if ($fresh2 -like 'FROM A CLAIM*') {
+      Mfa 'Confirm in Sign-in log' "Authentication Details: 'MFA requirement satisfied by claim in the token' or 'Previously satisfied' = a claim; a method row with 'Success' at this time = fresh MFA"
+    }
+  }
+  if ($proxy) { Mfa 'Chained sign-in' "this is Entra's MFA. $($proxy.Vendor) may also run its own MFA - see its System Log" }
+
+  # --- Where to prove it: Entra Sign-in logs ---
+  $look = if ($form -and $form.RequestId) { $form } else { @($mfaEv + $idpPages | Where-Object { $_.RequestId } | Sort-Object Index) | Select-Object -Last 1 }
+  if ($look) {
+    $crid = Get-Header $entries[$look.Index].response 'client-request-id' | Select-Object -First 1
+    $ids = "Request ID $($look.RequestId)"
+    if ($crid) { $ids += ", Correlation ID $crid" }
+    Mfa 'Find it in Sign-in logs' "$ids at $(Fmt $look.Time) -> Authentication Details tab"
+  }
+}
+
+# =====================================================================
+#  5c. Authentication context (informational: black on dark yellow)
+#      Names and rules from Microsoft: single-sign-on-saml-protocol (AuthnRequest + AuthnStatement)
+# =====================================================================
+# The 12 class URIs Entra supports in RequestedAuthnContext, named as in Microsoft's table
+$authnAskable = [ordered]@{
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Kerberos'             = 'Kerberos'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Password'             = 'User name and password'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:PGP'                  = 'PGP Public Key Infrastructure'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:SecureRemotePassword' = 'Secure Remote Password'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:XMLDSig'              = 'XML Digital Signature'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:SPKI'                 = 'Simple public-key infrastructure'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Smartcard'            = 'Smartcard'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:SmartcardPKI'         = 'Smartcard with enclosed private key and a PIN'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:TLSClient'            = 'Transport Layer Security (TLS) client'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:Unspecified'          = 'Unspecified'
+  'urn:oasis:names:tc:SAML:2.0:ac:classes:X509'                 = 'X.509 certificate'
+  'urn:federation:authentication:windows'                       = 'Integrated Windows authentication'
+}
+# What Entra's returned class means: the Entra sign-in methods Microsoft maps to it ("the strongest method is reflected")
+$authnReturned = @{
+  'Password'                    = 'Password'
+  'PasswordProtectedTransport'  = 'Password (over HTTPS)'
+  'MobileOneFactorUnregistered' = 'Authenticator push, SMS or email (single factor)'
+  'MobileTwoFactorContract'     = 'Authenticator push / SMS / phone call / email with another factor (MFA), or passwordless phone sign-in'
+  'TimeSyncToken'               = 'Authenticator TOTP code or hardware OATH token'
+  'Telephony'                   = 'Phone call (single factor)'
+  'SmartcardPKI'                = 'FIDO2 key, device-bound passkey, Windows Hello for Business, or multi-factor certificate (phishing-resistant MFA)'
+  'SoftwarePKI'                 = 'Synced passkey (phishing-resistant MFA)'
+  'X509'                        = 'Single-factor certificate, or device-based X509'
+  'Kerberos'                    = 'Windows Integrated Authentication (Kerberos)'
+  'Unspecified'                 = "Unspecified - Entra didn't name the method (Microsoft's table lists Temporary Access Pass; seen for other methods too) - see [MFA] for how the user signed in"
+  'windows'                     = 'Integrated Windows authentication'
+}
+# -Returned: name it by Microsoft's "method -> class" table (response); otherwise by the RequestedAuthnContext table (request)
+function Get-AuthnName([string]$uri, [switch]$Returned) {
+  $short = ($uri -split ':')[-1]
+  if ($Returned -and $authnReturned.ContainsKey($short)) { return $authnReturned[$short] }
+  if ($authnAskable.Contains($uri)) { return $authnAskable[$uri] }
+  if ($authnReturned.ContainsKey($short)) { return $authnReturned[$short] }
+  return $short
+}
+
+$aq = if ($req -and $req.Req) { $req } elseif ($reqView -and $reqView.Req) { $reqView } else { $null }
+$authnInstant = $null
+if ($asrt) { $authnInstant = ToTime (Val ".//*[local-name()='AuthnStatement']/@AuthnInstant" $asrt) }
+if (($aq -and $aq.Req.Type -eq 'AuthnRequest') -or $asrt) {
+  $script:area = 'Match'
+  Out-Line ''
+  Out-Line '---- Authentication context ----' 'Black' 'DarkYellow'
+
+  # --- Asked: RequestedAuthnContext in the request to Entra ---
+  if ($aq -and $aq.Req.Type -eq 'AuthnRequest') {
+    $askedList = @($aq.Req.AuthnCtx)
+    if (-not $askedList.Count) {
+      Authn 'Asked (request)' 'not sent - the app accepts any sign-in method (recommended for Entra)'
+    } else {
+      foreach ($u in $askedList) {
+        Authn 'Asked (request)' "$(Get-AuthnName $u)  ($u)"
+        if (-not $authnAskable.Contains($u)) {
+          Warn 'AuthnContext asked' "$u isn't in Microsoft's supported list" "Entra supports 12 class URIs in RequestedAuthnContext (Kerberos, Password, PGP, SecureRemotePassword, XMLDSig, SPKI, Smartcard, SmartcardPKI, TLSClient, Unspecified, X509, urn:federation:authentication:windows) - remove RequestedAuthnContext or use one of these"
+        }
+      }
+      $cmp = [string]$aq.Req.AuthnCmp
+      if (-not $cmp) { Authn 'Comparison' 'not sent (= exact by the SAML standard)' }
+      elseif ($cmp -eq 'exact') { Authn 'Comparison' 'exact' }
+      else { Warn 'Comparison' "$cmp" "Microsoft requires Comparison='exact' when RequestedAuthnContext is sent - change it in the app, or remove RequestedAuthnContext" }
+    }
+  }
+
+  # --- Returned: AuthnContextClassRef + AuthnInstant in Entra's response ---
+  if ($asrt) {
+    if ($authCtx) { Authn 'Returned (response)' "$(Get-AuthnName $authCtx -Returned)  ($authCtx)" }
+    else { Authn 'Returned (response)' 'no AuthnContextClassRef in the assertion' }
+    if ($authnInstant) {
+      $ref = $null; $refName = ''
+      if ($aq -and $aq.Time) { $ref = $aq.Time; $refName = 'the request' }
+      elseif ($aq -and $aq.Req.IssueInstant) { $ref = $aq.Req.IssueInstant; $refName = 'the request' }
+      $toResp = if ($tIss) { [int]($tIss - $authnInstant).TotalSeconds } else { $null }
+      $fresh = $null
+      if ($ref) { $fresh = ($authnInstant -ge $ref.AddMinutes(-2)) }   # 2 min allowance for clock differences
+      elseif ($null -ne $toResp) { $fresh = ($toResp -le 300) }
+      $ago = { param([int]$sec) if ($sec -lt 120) { "${sec}s" } elseif ($sec -lt 7200) { "$([int]($sec / 60)) min" } else { "{0:N1} h" -f ($sec / 3600) } }
+      $when = Fmt $authnInstant
+      if ($fresh -eq $true) {
+        $d = if ($null -ne $toResp) { " ($(& $ago $toResp) before the response)" } else { '' }
+        if ($ref) { Authn 'Authenticated at' "$when - FRESH sign-in during this flow$d" }
+        else      { Authn 'Authenticated at' "$when - RECENT sign-in$d (no request to compare with)" }
+      } elseif ($fresh -eq $false) {
+        if ($ref) { $sec = [int]($ref - $authnInstant).TotalSeconds } else { $sec = $toResp; $refName = 'the response' }
+        Authn 'Authenticated at' "$when - SESSION REUSED: the user signed in $(& $ago $sec) before $refName, no new sign-in"
+      } else {
+        Authn 'Authenticated at' $when
+      }
+      # Cross-check with ForceAuthn (did Entra do what the request asked?)
+      if ($aq -and $aq.Req.ForceAuthn -eq 'true' -and $fresh -eq $false) {
+        Warn 'ForceAuthn not honoured?' 'the request had ForceAuthn=true but the user was not signed in again' "Compare the response's InResponseTo with this request, and check the Sign-in log for this sign-in"
+      } elseif ($aq -and $aq.Req.ForceAuthn -ne 'true' -and $fresh -eq $true) {
+        Authn 'Why fresh' "not forced by the request (ForceAuthn not true) - the user had no Entra session yet, the session had ended, or Conditional Access sign-in frequency asked again"
+      } elseif ($aq -and $aq.Req.ForceAuthn -eq 'true' -and $fresh -eq $true) {
+        Authn 'Why fresh' 'as asked: the request had ForceAuthn=true'
+      }
+    } else {
+      Authn 'Authenticated at' 'no AuthnInstant in the assertion'
+    }
+  }
+}
+
+# =====================================================================
 #  6. Request <-> Response
 # =====================================================================
 Write-SamlSection 'Request <-> Response' 'Match'
@@ -1056,7 +1498,7 @@ if ($AppCertFile -or $MetadataFile) {
   }
 }
 
-Write-SamlSection 'App side (steps 6-7)' 'App'
+Write-SamlSection "$(if ($proxy) { "$($proxy.Vendor) side" } else { 'App side' }) (steps 6-7)" 'App'
 if (-not $HarFile) {
   Info 'App side' 'needs -HarFile'
 } elseif ($notSent) {
@@ -1191,6 +1633,65 @@ if (-not $HarFile) {
 }
 
 # =====================================================================
+#  7b. Downstream: proxy IdP -> app (chained sign-in only)
+#  Not Entra's leg, so nothing here is a FAIL: expected values are [CHAIN] notes (Magenta);
+#  only a clear error (non-Success status, 4xx/5xx, error page, loop back to Entra) is a WARN.
+# =====================================================================
+if ($proxy) {
+  $script:area = 'Downstream'
+  Out-Line ''
+  Out-Line "---- Downstream: $($proxy.Vendor) -> app (not Entra; informational) ----" 'Magenta'
+  $panw = $false
+  foreach ($dp in $proxy.Posts) {
+    $dx = $null
+    try { $dx = New-SamlXml (ConvertFrom-SamlValue $dp.Value) } catch { }
+    Note 'ACS POST (app)' "$($dp.Url) (#$($dp.Index))"
+    if ($dp.Url -match '(?i)^https://[^/]*paloaltonetworks\.com/') { $panw = $true }
+    if ($dx) {
+      $dIss = Get-SamlIssuer $dp.Value
+      Note 'Issuer' "$dIss  ($($proxy.Vendor), not Entra - expected)"
+      $dAud = Val "//*[local-name()='Audience']" $dx
+      if ($dAud) { Note 'Audience (app Entity ID)' $dAud }
+      $dSt = Val "/*/*[local-name()='Status']/*[local-name()='StatusCode']/@Value" $dx
+      if ($dSt -like '*:Success') { Note 'Status' 'Success' }
+      else { Warn 'Status' ($dSt -replace '.*:', '') "$($proxy.Vendor) refused the sign-in to the app - check $($proxy.Vendor)'s System Log" }
+    }
+    $de = $dp.Entry
+    $ds = [int]$de.response.status
+    $dl = Get-Header $de.response 'location' | Select-Object -First 1
+    if ($ds -ge 200 -and $ds -lt 300) {
+      Note 'App reply' "$ds"
+    } elseif ($ds -ge 300 -and $ds -lt 400) {
+      $dAbs = $dl
+      try { if ($dl) { $dAbs = [Uri]::new([Uri][string]$dp.Url, $dl).AbsoluteUri } } catch { }
+      $dv = Get-UrlVerdict $dAbs
+      if ($dv -eq 'idp') { Warn 'App reply' "$ds -> $(Short $dl 100)" "The app sent the user back to Entra - it didn't accept $($proxy.Vendor)'s response" }
+      elseif ($dv -eq 'error') { Warn 'App reply' "$ds -> $(Short $dl 100)" "The app redirected to an error page - see its log" }
+      else { Note 'App reply' "$ds redirect -> $(Short $dl 100)" }
+      if ($dAbs -match '(?i)/am/[^?]*\?.*authIndexType=') {
+        $tree = ''; if ($dAbs -match '(?i)[?&]authIndexValue=([^&]+)') { $tree = " '$(Unesc $Matches[1])'" }
+        Note 'ForgeRock AM' "login journey$tree resumed after the ACS - normal; success is decided by the next /am/json/.../authenticate call"
+      }
+    } elseif ($ds -eq 0) {
+      Info 'App reply' 'no reply recorded'
+    } else {
+      Warn 'App reply' "$ds $($de.response.statusText)" "The app errored handling $($proxy.Vendor)'s response - read the app's log"
+    }
+    $dChain = @(Get-RedirectChain $dp.Index)
+    if ($dChain.Count -and $dChain[-1].Index -ge 0) {
+      $dLast = $dChain[-1]
+      $dBad = [int]$dLast.Status -ge 400 -or (Get-UrlVerdict $dLast.Url) -eq 'error'
+      if ($dBad) { Warn 'Landed on' "$($dLast.Status) $(Short $dLast.Url 70)" "The sign-in to the app ended on an error page" }
+      else { Note 'Landed on' "$($dLast.Status) $(Short $dLast.Url 70)" }
+    }
+  }
+  if ($panw) {
+    Note 'Known exception' "Palo Alto CLM: Entra -> Palo Alto's Okta (CIAM) -> CLM (ForgeRock AM). Okta's Issuer and the 302 into /am/?...PanSSO are expected, not errors"
+  }
+  Note 'Configured in' "$($proxy.Vendor) and the app, not in Entra. If users still can't get in, check $($proxy.Vendor)'s System Log and the app's log"
+}
+
+# =====================================================================
 #  8. Verdict
 # =====================================================================
 Write-SamlSection 'Verdict' 'Verdict'
@@ -1227,6 +1728,10 @@ if ($script:fails -eq 0) {
     if ($script:failAreas[$k]) { Out-Line ("  Broke at: {0}  [{1} fail(s)]" -f $areaText[$k], $script:failAreas[$k]) 'Red' }
   }
 }
+if ($proxy) {
+  Out-Line "Chained sign-in through $($proxy.Name): the checks above are for the Entra leg ($($proxy.Vendor) <-> Entra)." 'Magenta'
+  Out-Line "The $($proxy.Vendor) -> app leg is informational (see Downstream) and never fails this verdict." 'Magenta'
+}
 
 if ($lastQ) {
   # No response: the request is all we have, so compare it with the Entra app's settings
@@ -1244,7 +1749,8 @@ if ($lastQ) {
 
 if ($x) {
   Out-Line ''
-  Out-Line "Confirm these against the app's config:" 'Cyan'
+  if ($proxy) { Out-Line "Confirm these against the Entra app's Basic SAML Configuration and $($proxy.Vendor)'s IdP settings ($($proxy.Vendor) is the 'app' Entra signs in to):" 'Cyan' }
+  else { Out-Line "Confirm these against the app's config:" 'Cyan' }
   if ($audience) { Out-Line ("  Audience    {0,-55} = app's Entity ID / Identifier" -f $audience) 'White' }
   if ($dest)     { Out-Line ("  ACS URL     {0,-55} = app's Reply URL" -f $dest) 'White' }
   foreach ($t in $thumbs) { Out-Line ("  Thumbprint  {0,-55} = Entra > Single sign-on > SAML Certificates" -f $t) 'White' }
