@@ -21,6 +21,14 @@
 
 ---
 
+> [!CAUTION]
+> ### ⚠️ Running on production is at your own risk: tell your security team first
+> These scripts are provided **as is, with no warranty**. Run them on a production server or an admin workstation **at your own responsibility**.
+>
+> **Before you run them anywhere in production, inform your security team and get their approval.** Antivirus and EDR tools (Microsoft Defender, CrowdStrike, SentinelOne, …) may **flag, quarantine or delete** the script. It reads sign-in data that token-stealing tools also look for (session cookies, device token headers, password form fields) and decodes Base64 + deflate. The script only checks whether these are present; it never prints, stores or sends them. Even so, an alert raised on a prod server needs to be explained.
+>
+> ✅ **Recommended:** run it on a **non-production analyst machine or jump box**, not on the app or identity servers. Read the full guidance: [Production use & security approval](#prod-use).
+
 <a id="toc"></a>
 ## 📑 Table of contents
 
@@ -40,6 +48,7 @@
 - 🧯 [Troubleshooting](#troubleshooting)
 - 🧪 [Test the scripts](#testing)
 - 🛡 [Security](#security)
+  - ⚠️ [Production use & security approval](#prod-use)
 - 📁 [Project structure](#project-structure)
 
 <a id="why"></a>
@@ -230,6 +239,9 @@ If Windows blocks the script the first time, allow it for the current window onl
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
+
+> [!WARNING]
+> **Production or managed machine?** Running it there is **at your own responsibility**. Inform your security team before you run it, because EDR tools may quarantine the script. See [Production use & security approval](#prod-use).
 
 <a id="quick-start"></a>
 ## 🚀 Quick start
@@ -517,7 +529,8 @@ The scripts show whether **Entra's token is good**. If it is, and the app still 
 | 🍪 `Cookie ...` FAIL (SameSite=None without Secure) | Browsers drop that cookie. Add `Secure`. |
 | 📨 `Request decodes` FAIL | The SAMLRequest was cut off. Copy the whole URL (**Copy URL**) or the value (**Copy value**) again. |
 | 📭 "No SAML traffic found" / "No SAMLResponse to check" | Turn on **Preserve log**, start before opening the app, and save with **Save all as HAR *with content***. |
-| 🛑 "Running scripts is disabled" | Run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that window. |
+| 🛑 "Running scripts is disabled" | Run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that window. On a managed or prod machine, ask your security team first: see [Production use](#prod-use). |
+| 🦠 The `.ps1` **disappeared** or was **quarantined** after running | An antivirus or EDR tool removed it. Don't work around it: give the detection name to your security team for review and approval. See [Production use & security approval](#prod-use). |
 
 <a id="testing"></a>
 ## 🧪 Test the scripts
@@ -564,6 +577,42 @@ Remove-Item .\test-nopost.har
 - 🚫 **Don't paste them** into chat tools, tickets or websites. To share a report, use `-Redact`.
 - 🧹 **Delete them** when you have finished troubleshooting.
 - 🔒 The scripts make **no network calls**; everything stays on your machine.
+
+<a id="prod-use"></a>
+### ⚠️ Production use & security approval
+
+> [!WARNING]
+> **Use at your own responsibility.** The scripts come with **no warranty or support guarantee**. You are responsible for where and how you run them, and for the HAR files you collect.
+
+**Before running in production**
+
+| | Step | Why |
+|---|---|---|
+| 1️⃣ | **Inform your security team** (SOC / EDR owners) and get approval **before** the first run | An unexplained script on a prod server raises an incident, and the EDR tool may quarantine or delete it. |
+| 2️⃣ | **Prefer a non-production machine**: an analyst workstation or jump box | The HAR holds live session tokens. Keep it off app and identity servers. |
+| 3️⃣ | **Have it allowed the approved way**: allow it by file hash, or sign it with your organisation's code-signing certificate | Signed scripts also pass AppLocker / WDAC and `AllSigned` execution policies. Re-approve after every update, because the hash changes. |
+| 4️⃣ | **Review the code** you run; get it from this repo, not from a forwarded copy | It's plain PowerShell with no modules and no network calls, so it's quick to review. |
+| 5️⃣ | **Delete the HAR and reports** when you're done | See the bullets above. |
+
+**Why security tools may flag it**
+
+The script reads the same parts of a sign-in that credential-theft tools target. It only checks **whether** they are there:
+
+| What it reads | What it does with it |
+|---|---|
+| `ESTSAUTH` / `ESTSAUTHPERSISTENT` cookies (Entra session) | Says whether they are present. **Never printed.** |
+| `x-ms-RefreshTokenCredential` header or cookie (device PRT) | Notes that device SSO was used. **Never printed.** |
+| `passwd` and phone sign-in form fields | Notes how the user signed in. **The value is never read into the output.** |
+| Base64 + deflate decoding | Normal SAML Redirect binding decoding. |
+
+> [!IMPORTANT]
+> **If the script was quarantined or deleted**, don't try to get around the detection by renaming, obfuscating or excluding it yourself. Give your security team the detection name and ask them to review and allow it, or report a false positive to the vendor. To find the detection name in Defender:
+>
+> ```powershell
+> Get-MpThreatDetection | Sort-Object InitialDetectionTime -Descending | Select-Object -First 5 |
+>   Format-List InitialDetectionTime, ThreatID, Resources, ActionSuccess
+> Get-MpThreat | Format-List ThreatID, ThreatName
+> ```
 
 <a id="project-structure"></a>
 ## 📁 Project structure
